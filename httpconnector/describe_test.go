@@ -53,12 +53,15 @@ func TestDescribe_NoSecretValues(t *testing.T) {
 func TestReport(t *testing.T) {
 	env := settings.Map{
 		"TEMPORAL_CONFIG_FILE":                 filepath.Join(t.TempDir(), "none.toml"),
+		"TEMPORAL_NAMESPACE":                   "connectors",
+		TaskQueueEnvVar:                        "nexus-connector-http",
 		AllowedDomainsEnvVar:                   "api.stripe.com",
 		AttemptTimeoutEnvVar:                   "30",
 		"HTTP_CONNECTOR_SECRET_STRIPE":         "sk_live_never_logged",
 		"HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS": "api.stripe.com",
 	}
 	a := New(Config{
+		TaskQueue:       "nexus-connector-http",
 		AllowedDomains:  []string{"api.stripe.com"},
 		AttemptTimeout:  30 * time.Second,
 		RateLimitWindow: 5 * time.Minute,
@@ -68,6 +71,8 @@ func TestReport(t *testing.T) {
 	opts, err := temporalclient.Options(env)
 	require.NoError(t, err)
 	require.Equal(t, `Outbound Connector configuration (values marked "default" come from variables that aren't set):
+  Outbound Connector
+    NEXUS_TASK_QUEUE                        nexus-connector-http
   Allowed hosts
     HTTP_CONNECTOR_ALLOWED_DOMAINS          api.stripe.com
   Requests
@@ -77,7 +82,7 @@ func TestReport(t *testing.T) {
     HTTP_CONNECTOR_RATE_LIMIT_MINUTES       5m (default)
     HTTP_CONNECTOR_MAX_DURATION_MINUTES     25h (default)
   Temporal
-    namespace                               connectors (default)
+    namespace                               connectors
     address                                 localhost:7233 (default)
     payload codec                           none: payloads go to Temporal as they are, unencrypted (set TEMPORAL_CODEC_ENDPOINT to encrypt them)
 What the Outbound Connector will do:

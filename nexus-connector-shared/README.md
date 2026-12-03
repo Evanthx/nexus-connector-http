@@ -13,7 +13,7 @@ repo has a copy. Moving to the module is then only a change of import path.
 | Package | What it does | Used by |
 |---|---|---|
 | `settings` | Declaring and reading environment variables: `Program`, `Variable`, `Env`, and the parse functions most variables need (`Text`, `RequiredText`, `PositiveInt`, `Bool`, `Duration`, `Minutes`, ...), each returning its default when unset. The only code that reads the process's environment. Generates the tables in `docs/setup.md`. | Every program |
-| `temporalclient` | The Temporal client options every program connects with: `TEMPORAL_*` variables and the profile file, namespace default `connectors`, and the payload codec. The startup report's Temporal section. | Every program |
+| `temporalclient` | The Temporal client options every program connects with: `TEMPORAL_*` variables and the profile file, a namespace required (no default), and the payload codec. The startup report's Temporal section. | Every program |
 | `codec` | Encryption: adds the user's payload codec (`TEMPORAL_CODEC_ENDPOINT`, or compiled in) to the client, encrypting payloads and errors, and checks it works at startup. | `temporalclient`, `startup` |
 | `startup` | How a program starts: collect every problem before exiting, connect to Temporal, then wait for the payload codec and the program's own system. | Every program's `main` |
 | `report` | The startup report's format: settings in sections, defaults marked, durations as people write them, then what the program will do. | Every program |

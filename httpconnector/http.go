@@ -28,14 +28,16 @@ import (
 	"go.temporal.io/sdk/worker"
 )
 
-// TaskQueue is the Outbound Connector's task queue. The Nexus endpoint targets it.
-const TaskQueue = "nexus-connector-http"
+// TaskQueueEnvVar names the task queue the Outbound Connector polls and its Nexus endpoint targets.
+// It is required: there is no default, so two deployments never share one by accident.
+const TaskQueueEnvVar = "NEXUS_TASK_QUEUE"
 
 // HTTPActivities is the HTTP connector's calls, Send and its two ways to run, plus the rate-limit
 // cache they share. Register one instance per worker, so every call on that worker shares the
 // cache.
 type HTTPActivities struct {
-	mode           Mode // how the operation runs each call (ModeEnvVar)
+	taskQueue      string // the task queue the Outbound Connector polls (TaskQueueEnvVar)
+	mode           Mode   // how the operation runs each call (ModeEnvVar)
 	lim            *limiter
 	domains        []string      // allowed domains; nil allows any host (DisableAllowlist)
 	allowRedirects bool          // whether redirects are followed
@@ -51,6 +53,8 @@ type HTTPActivities struct {
 // Config is the Outbound Connector's configuration. The setup package reads it from the
 // environment variables named here, checking each.
 type Config struct {
+	// TaskQueue is the task queue the Outbound Connector polls (TaskQueueEnvVar).
+	TaskQueue string
 	// Mode is how the request operation runs each call (ModeEnvVar); "" is ModeActivity.
 	Mode Mode
 	// AllowedDomains are the hosts requests may go to, each with its subdomains
@@ -78,6 +82,7 @@ func New(cfg Config, env settings.Env) *HTTPActivities {
 		mode = ModeActivity
 	}
 	return &HTTPActivities{
+		taskQueue:      cfg.TaskQueue,
 		mode:           mode,
 		lim:            newLimiter(cfg.RateLimitWindow),
 		domains:        cfg.AllowedDomains,

@@ -4,6 +4,8 @@ Common errors, their causes, and fixes.
 
 ## Worker fails to start
 
+**`set TEMPORAL_NAMESPACE: the namespace the program runs in (or set namespace in the Temporal profile file)`** or **`set NEXUS_TASK_QUEUE: ...`**: the Outbound Connector's namespace and task queue have no default, so a missing one can't send its work to another deployment. Set both to the namespace and task queue the Nexus endpoint targets, such as `connectors` and `nexus-connector-http`.
+
 **`HTTP_CONNECTOR_RATE_LIMIT_MINUTES must be a whole number of minutes, at least 1, not "..."`** (or `MAX_DURATION_MINUTES`): the value must be a whole number of minutes, at least 1. Any other value (a float, a string, 0) causes the Outbound Connector to exit before logging `Starting worker`.
 
 **`HTTP_CONNECTOR_MODE must be "activity" or "sync", not "..."`**: set it to `activity` (the default) or `sync`, in any case, or leave it unset.
@@ -36,7 +38,7 @@ Common errors, their causes, and fixes.
 
 A workflow that never advances past the Nexus operation usually means one of:
 
-- **The Outbound Connector is not polling.** Check that `go run ./cmd/outbound` is still running and connected to the right namespace and task queue (`nexus-connector-http`).
+- **The Outbound Connector is not polling.** Check that `go run ./cmd/outbound` is still running and connected to the namespace and task queue the endpoint targets (`TEMPORAL_NAMESPACE` and `NEXUS_TASK_QUEUE`; the startup log's `Starting worker on namespace ..., task queue ...` line shows both).
 - **The endpoint does not exist.** The dev server keeps endpoints in memory. If you restarted it, recreate the endpoint (step 2 of [Setup](setup.md)).
 - **The caller's worker is not polling.** The caller workflow is stuck, not the Outbound Connector. Check that the caller's worker is running.
 

@@ -75,8 +75,8 @@ func TestSettings_JSON(t *testing.T) {
 	}
 	require.Equal(t, want, names, "every variable in the settings list, in its order")
 
-	require.Equal(t, "Secrets", p.Sections[1].Title)
-	f := p.Sections[1].Families[0]
+	require.Equal(t, "Secrets", p.Sections[2].Title)
+	f := p.Sections[2].Families[0]
 	require.Equal(t, httpconnector.SecretEnvPrefix, f.Prefix)
 	require.Equal(t, []string{"ORPHAN", "STRIPE"}, f.Instances)
 	require.Equal(t, settings.InstanceNamePattern, f.NamePattern)
@@ -143,6 +143,7 @@ func TestTest_ReportsEverySettingsProblemAsStartupDoes(t *testing.T) {
 		httpconnector.AllowRedirectsEnvVar:   "yes",
 		stripe:                               "sk_typed",
 		"TEMPORAL_ADDRESS":                   "127.0.0.1:1",
+		"TEMPORAL_NAMESPACE":                 "connectors",
 	}
 	_, resp := ct.PostTest(t, configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs), configui.TestRequest{Program: "outbound", Values: values})
 	require.False(t, resp.OK)
@@ -150,7 +151,9 @@ func TestTest_ReportsEverySettingsProblemAsStartupDoes(t *testing.T) {
 	_, startupErr := setup.Outbound.Load(settings.Map(values))
 	require.Error(t, startupErr)
 	require.Equal(t, strings.Split(startupErr.Error(), "\n"), ct.CheckTitled(t, resp, "Settings").Problems)
-	require.Len(t, ct.CheckTitled(t, resp, "Settings").Problems, 4)
+	require.Len(t, ct.CheckTitled(t, resp, "Settings").Problems, 5)
+	require.Contains(t, ct.CheckTitled(t, resp, "Settings").Problems, "set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets",
+		"the task queue has no default")
 	require.Contains(t, ct.CheckTitled(t, resp, "Temporal").Problems[0], "Failed to connect to Temporal at 127.0.0.1:1")
 	require.Equal(t, "Fix the settings first.", ct.CheckTitled(t, resp, "Outbound Connector").Skipped)
 }
@@ -179,6 +182,7 @@ func TestTest_SendsARequestWithPageValuesAndNeverReturnsSecrets(t *testing.T) {
 		Program: "outbound",
 		Values: map[string]string{
 			httpconnector.AllowedDomainsEnvVar:             "127.0.0.1",
+			httpconnector.TaskQueueEnvVar:                  "nexus-connector-http",
 			httpconnector.SecretEnvPrefix + "KEPT_DOMAINS": "127.0.0.1",
 			stripe:             "typed_s3cret",
 			stripeDomains:      "127.0.0.1",
@@ -215,6 +219,7 @@ func TestTest_ConnectorProblems(t *testing.T) {
 		Program: "outbound",
 		Values: map[string]string{
 			httpconnector.AllowedDomainsEnvVar: "example.com",
+			httpconnector.TaskQueueEnvVar:      "nexus-connector-http",
 			stripe:                             "sk",
 			stripeDomains:                      "api.stripe.com, api.example.com",
 			"TEMPORAL_ADDRESS":                 "127.0.0.1:1",
@@ -252,7 +257,9 @@ func TestTest_Temporal(t *testing.T) {
 	h := configui.NewServer(pageTitle, base, programs)
 	req := configui.TestRequest{Program: "outbound", Values: map[string]string{
 		httpconnector.AllowedDomainsEnvVar: "example.com",
+		httpconnector.TaskQueueEnvVar:      "nexus-connector-http",
 		"TEMPORAL_ADDRESS":                 server.FrontendHostPort(),
+		"TEMPORAL_NAMESPACE":               "connectors",
 		"TEMPORAL_CONFIG_FILE":             base["TEMPORAL_CONFIG_FILE"], // as the page sends every variable it shows
 	}}
 	_, resp := ct.PostTest(t, h, req)
@@ -270,7 +277,7 @@ func TestTest_Temporal(t *testing.T) {
 		Spec: &nexuspb.EndpointSpec{
 			Name: "http-endpoint",
 			Target: &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_Worker_{Worker: &nexuspb.EndpointTarget_Worker{
-				Namespace: "connectors", TaskQueue: httpconnector.TaskQueue,
+				Namespace: "connectors", TaskQueue: "nexus-connector-http",
 			}}},
 		},
 	})

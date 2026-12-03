@@ -70,11 +70,13 @@ the real error. docs/errors.md#activity-or-sync-mode compares them.
 
 The Outbound Connector, the test caller's worker, and the starter connect to Temporal like the `temporal` CLI,
 with `envconfig`: `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`,
-`TEMPORAL_PROFILE`, and the CLI's profile file. With none, `localhost:7233`. The namespace defaults
-to `connectors` for the Outbound Connector and `http-testcaller` for the test caller; give each process
-its own. Any namespace works, including `default`. All Nexus connectors share `connectors` by
-default and are kept apart by task queue; this one's is the constant `nexus-connector-http`, so
-copies of it in one namespace share the same work.
+`TEMPORAL_PROFILE`, and the CLI's profile file. With none, `localhost:7233`. The Outbound
+Connector's namespace (`TEMPORAL_NAMESPACE` or the profile file) and task queue (`NEXUS_TASK_QUEUE`)
+have **no default**: it won't start without both, so a missing setting can't silently send work to,
+or share a queue with, another deployment. The examples use `connectors` and `nexus-connector-http`.
+Any namespace works, including `default`. The test caller's namespace defaults to `http-testcaller`.
+Copies with the same namespace and task queue share the same work: give each Outbound Connector its
+own task queue, or the same configuration if they are meant to share work.
 
 ## Run the Outbound Connector
 
@@ -88,7 +90,7 @@ copies of it in one namespace share the same work.
 
    Add `--http-port 7243` if anything will call the endpoint over plain HTTP.
 2. **Create the Nexus endpoint** targeting the Outbound Connector's namespace and task queue
-   `nexus-connector-http` (`httpconnector.TaskQueue`):
+   (`TEMPORAL_NAMESPACE` and `NEXUS_TASK_QUEUE` in step 3):
 
    ```bash
    temporal operator nexus endpoint create --name http-endpoint \
@@ -101,6 +103,8 @@ copies of it in one namespace share the same work.
 3. **Export secrets, then run the Outbound Connector** in the same terminal:
 
    ```bash
+   export TEMPORAL_NAMESPACE=connectors   # required; the endpoint's target namespace
+   export NEXUS_TASK_QUEUE=nexus-connector-http   # required; the endpoint's target task queue
    export HTTP_CONNECTOR_ALLOWED_DOMAINS="httpbin.org"   # required; or "DISABLE ALLOWLIST"
    export HTTP_CONNECTOR_SECRET_WEATHER=...   # any API keys callers will name,
    export HTTP_CONNECTOR_SECRET_WEATHER_DOMAINS=api.weatherapi.com   # each with its hosts
@@ -109,13 +113,14 @@ copies of it in one namespace share the same work.
 
    To work out and test the variables with the user, run `make configui` and have them open
    http://localhost:8090 (localhost only). Its Test checks every variable as startup does, connects
-   to Temporal, checks the namespace and that an endpoint targets it and `nexus-connector-http`, and
+   to Temporal, checks the namespace and that an endpoint targets it and `NEXUS_TASK_QUEUE`, and
    can send one GET through the Outbound Connector's request code. It changes no environment; it lists the
    `export` lines. The full list of variables is in docs/setup.md, generated from
    `setup/settings.go`.
 
    | Variable | Value |
    |---|---|
+   | `NEXUS_TASK_QUEUE` | **Required**, no default. The task queue the Outbound Connector polls and its endpoint targets. Unset makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_MODE` | Optional. `activity` (default) or `sync`, any case; see What this is. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_SECRET_*` | API keys callers can name in `apiKeyEnvVar`, or as any header's whole value. |
    | `HTTP_CONNECTOR_SECRET_*_DOMAINS` | **Required for each secret.** Where it may be sent: a list like `HTTP_CONNECTOR_ALLOWED_DOMAINS` (domains with their subdomains, exact IPv4 addresses, or `DISABLE ALLOWLIST` for any allowed host). A secret without one, or one whose secret is unset or empty, makes the Outbound Connector exit at startup. A `_DOMAINS` variable is never a secret. |
@@ -124,7 +129,7 @@ copies of it in one namespace share the same work.
    | `HTTP_CONNECTOR_MAX_DURATION_MINUTES` | Optional. Whole minutes ≥ 1, default 1500 (25h). The longest a call retries, when the caller's timeout is longer or unset. Not used in sync mode. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_ALLOW_REDIRECTS` | Optional. `true` or `false` (anything `strconv.ParseBool` takes), default `false`: no redirect is followed, even on the same host. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_ALLOWED_DOMAINS` | **Required.** Comma-separated domains, e.g. `temporal.io, api.stripe.com`; spaces ignored. Each allows itself and its subdomains. `DISABLE ALLOWLIST` (`DisableAllowlist`, any case) as the whole value allows any host. Unset or empty, or an entry that isn't a bare domain of at least two labels (scheme, port, path, `*`, empty, a single label such as `com` or `localhost`, or a partial IPv4 address such as `10.0`), makes the Outbound Connector exit at startup. An IPv4 entry matches only that address. |
-   | `TEMPORAL_*` | As above. Every one `envconfig` reads is in `settings.Temporal`'s section. |
+   | `TEMPORAL_*` | As above. `TEMPORAL_NAMESPACE` is required unless the profile file sets the namespace. Every one `envconfig` reads is in `settings.Temporal`'s section. |
    | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Optional, read by Go itself (and lower case when upper is unset or empty), not the Outbound Connector's code. Requests use them; the gRPC connection to Temporal uses `HTTPS_PROXY` and `NO_PROXY`. |
 
 ## Call it
@@ -196,7 +201,9 @@ and isn't encrypted, and the demo (`DEMO_ENCRYPTION_KEY`,
   ScheduleToClose)`; the reason is on the caller workflow's pending Nexus operation (`temporal
   workflow describe`). Use activity mode for slow endpoints, strict rate-limit waits, or callers that
   need the real error. In sync mode the caller's server retries on its own backoff (1s initial,
-  exponential, up to 1h; `component.nexusoperations.retryPolicy.*`), not after the rate-limit
+  exponential, up to 1h; the server-wide dynamic config
+  `component.nexusoperations.retryPolicy.initialInterval` and `.maxInterval`, which neither the
+  caller nor the Outbound Connector can set per call), not after the rate-limit
   window: the cache refuses those retries unsent until it ends. `HTTP_CONNECTOR_MAX_DURATION_MINUTES`
   and the too-short-timeout check don't apply, so the caller's timeout is the only limit.
 - **Never put a secret in the request.** Name a `HTTP_CONNECTOR_SECRET_*` variable in
@@ -223,8 +230,8 @@ and isn't encrypted, and the demo (`DEMO_ENCRYPTION_KEY`,
 ## Check it is working
 
 - The Outbound Connector logs a startup report, then `Starting worker on namespace "connectors",
-  task queue "nexus-connector-http"`. The report lists the settings (defaults marked;
-  `HTTP_CONNECTOR_MODE` first under Requests), the Temporal namespace, address and `payload codec`
+  task queue "nexus-connector-http"` (the values set). The report lists the settings
+  (`NEXUS_TASK_QUEUE` first; defaults marked; `HTTP_CONNECTOR_MODE` first under Requests), the Temporal namespace, address and `payload codec`
   (`none: ...` unless `TEMPORAL_CODEC_ENDPOINT` is set; see Encryption), then what it will do: serve
   the task queue, how each call runs (`Run each call as a standalone activity
   (HTTP_CONNECTOR_MODE=activity), ...` or `Run each call within its Nexus request, with no activity
@@ -233,7 +240,7 @@ and isn't encrypted, and the demo (`DEMO_ENCRYPTION_KEY`,
   allowed: the allowlist is disabled ...`), then one line per secret (`Secret
   HTTP_CONNECTOR_SECRET_STRIPE may be sent to: api.stripe.com`, or `any allowed domain` / `any
   host` for `DISABLE ALLOWLIST`), or `Secrets: none`. It names variables, never values. Before that
-  it checks every `HTTP_CONNECTOR_*` variable and the connection to Temporal, and on any failure
+  it checks every variable it reads and the connection to Temporal, and on any failure
   exits with one message, `The Outbound Connector can't start:`, listing all of them.
 - Run a request end to end with the test caller (namespace `http-testcaller`), in two more
   terminals:
@@ -320,9 +327,9 @@ go test -short ./...                                           # skip the end-to
   with `External` (and `Aliases`, and `Mask` if part of it is secret); the setup page shows it
   read-only. Secrets a request names are read through `lookupSecret` (only variables starting
   with `SecretEnvPrefix`) from `HTTPActivities.env`.
-- Outside the package, `cmd/outbound` and `testcaller` use only `TaskQueue`, `Config`, `New`,
+- Outside the package, `cmd/outbound` and `testcaller` use only `Config`, `New`,
   `Register`, `HTTPActivities.Report`, the `ErrorType*` constants, `AllowedDomainsEnvVar` and
-  (the end-to-end test) `ModeEnvVar`;
+  (the end-to-end test) `ModeEnvVar` and `TaskQueueEnvVar`;
   `configui` uses `Config`, `New`, `HTTPActivities` (`Describe`, `CheckSecretsAllowed`,
   `Request`) and `SecretEnvPrefix`; `setup` uses the `*EnvVar` constants, `ParseDomains`,
   `ReadSecretDomains`, `DefaultAttemptTimeout`, `MinAttemptTimeout`, `ModeActivity`, `ModeSync` and
@@ -356,7 +363,7 @@ request through the code.
 
 - `http.nexusrpc.yaml` — the contract; `generated/httpapi` is generated from it.
 - `httpconnector/` — nearly all logic.
-  - `http.go`: `TaskQueue`; `Config` (including `Mode`) and `New(cfg, env)`; `Register(w, a)`, which
+  - `http.go`: `TaskQueueEnvVar`; `Config` (including `TaskQueue` and `Mode`) and `New(cfg, env)`; `Register(w, a)`, which
     builds the Nexus operation inline for `a.Mode()`; `Send`, one HTTP attempt that needs no
     Temporal context (its logger is the activity's or the Nexus operation's, else slog's default);
     the `Request` activity, which is just `Send`; `ApplyStatus`, which turns a response's status into the result (clears or marks the
@@ -439,7 +446,7 @@ request through the code.
   (2 MiB) is a `ClientError` without its response, whatever the status.
 - `describe.go`: `Describe`, the allowlist and secret lines (also the setup page's), and `Report`,
   the startup report (`report.Format`: the settings with `report.Env` marking defaults,
-  `temporalclient.Section`, then the task queue, `modeLine` (how each call runs), and `Describe`'s
+  `NEXUS_TASK_QUEUE` first, `temporalclient.Section`, then the task queue, `modeLine` (how each call runs), and `Describe`'s
   lines).
 - `setup/` — `settings.go`: `Outbound`, every variable the Outbound Connector reads, in sections,
   with the shared parse functions (`settings.Bool`, `settings.Minutes`, `settings.Required`) and the
@@ -451,13 +458,13 @@ request through the code.
 - `cmd/outbound` — the Outbound Connector's process. `main.go` holds only `main`, through
   `startup`: `startup.New`, `Config(err)` from `configFrom(env)` (in `config.go`: `setup.Outbound.Load`
   then `setup.Config`), `Temporal()`, `Problems()` (exit with every problem), `httpconnector.New`
-  once, `worker.New` on `TaskQueue`, `Register(w, connector)`, `connector.Report`, then `Ready(ctx)`
+  once, `worker.New` on `Config.TaskQueue`, `Register(w, connector)`, `connector.Report`, then `Ready(ctx)`
   (waits for the payload codec; `ErrStopped` means interrupted: stop quietly) before running the
   worker.
 - `nexus-connector-shared/` (the same in every Go connector repo; see its README) — `settings`
   (`Program`, `Load(env)`, `Define`/`Typed`, `DefineFamily`/`TypedFamily`, `Env`, `Markdown` for the
   docs tables, `Temporal{...}.Section()`, `External` variables), `temporalclient` (`Options`:
-  envconfig, namespace default `connectors`, then `codec.Apply`; `Section` for the report), `codec`
+  envconfig, no default namespace (an error when unset), then `codec.Apply`; `Section` for the report), `codec`
   (the payload codec: `Apply`, `WaitAtStartup`, `Describe`), `startup`, `report`, `deadline`,
   `configui` (the setup page), and test helpers (`test/codectest`, `test/configuitest`,
   `test/encryption`).

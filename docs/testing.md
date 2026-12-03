@@ -78,7 +78,7 @@ temporal workflow result --namespace http-testcaller --workflow-id my-request
 
 These are activity mode, the default. With `HTTP_CONNECTOR_MODE=sync` on the Outbound Connector, the 503 and 429 calls are retried by the caller's Temporal server instead, and fail with a `TimeoutError` when the 10 minutes are up (see [Errors — activity or sync mode](errors.md#activity-or-sync-mode)).
 
-While a request is being retried in activity mode you can inspect it as a standalone activity:
+While a request is being retried in activity mode you can inspect it as a standalone activity in the Outbound Connector's namespace (its `TEMPORAL_NAMESPACE`, `connectors` in [Setup](setup.md)):
 
 ```bash
 temporal activity list --namespace connectors

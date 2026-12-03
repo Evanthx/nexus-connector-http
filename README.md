@@ -105,6 +105,9 @@ tends to write them again:
   timeout.
 - **Keeping API keys out of workflow history.** Requests name an environment variable on the
   Outbound Connector; the key is read at send time and redacted from responses and error messages.
+  Don't put a credential in the request itself (`url`, `headers`, `queryParams` or `body`): it is
+  stored in workflow history as plain text, unless payloads are
+  [encrypted](docs/encryption.md), and isn't redacted.
 - **Limiting where requests can go.** An optional allowlist restricts the hosts the Outbound Connector will
   call, redirects included.
 

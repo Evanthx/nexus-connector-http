@@ -8,9 +8,8 @@ package settings
 // every payload with them. They have no check here: envconfig and codec read them, through the Env
 // the program hands them, and report what is wrong when the program connects.
 type Temporal struct {
-	// Namespace is the program's namespace when neither TEMPORAL_NAMESPACE nor the profile sets
-	// one, and NamespaceHelp explains TEMPORAL_NAMESPACE for the program.
-	Namespace     string
+	// NamespaceHelp explains TEMPORAL_NAMESPACE for the program. The namespace has no default:
+	// TEMPORAL_NAMESPACE or the profile file must set it (temporalclient.Options enforces it).
 	NamespaceHelp string
 	// Docs is Markdown added to TEMPORAL_ADDRESS's help in the docs, such as a link to the repo's
 	// section on connecting to Temporal Cloud.
@@ -38,7 +37,7 @@ func (t Temporal) Section() *Section {
 					"each one that is set overrides the profile file's value.",
 				Docs: t.Docs,
 			},
-			{Name: "TEMPORAL_NAMESPACE", Default: t.Namespace, Help: t.NamespaceHelp},
+			{Name: "TEMPORAL_NAMESPACE", Required: "unless the profile file sets it", Help: t.NamespaceHelp},
 			{
 				Name: "TEMPORAL_API_KEY", Default: "none", Secret: true,
 				Help: "An API key, for a Temporal Cloud namespace that uses API key authentication. Turns on TLS " +

@@ -32,7 +32,11 @@ import (
 	"go.temporal.io/sdk/worker"
 )
 
-const connectorNamespace = "connectors"
+// The Outbound Connector's namespace and task queue in these tests. Neither has a default.
+const (
+	connectorNamespace = "connectors"
+	connectorTaskQueue = "nexus-connector-http"
+)
 
 // TestEndToEnd runs the Outbound Connector and the test caller in separate namespaces on a dev server, as
 // the README describes, and makes requests through the Nexus endpoint. It needs the temporal CLI
@@ -53,7 +57,7 @@ func TestEndToEnd(t *testing.T) {
 	t.Setenv(httpconnector.SecretEnvPrefix+"LOCAL"+httpconnector.SecretDomainsSuffix, "127.0.0.1")
 	t.Setenv(httpconnector.SecretEnvPrefix+"ELSEWHERE", "elsewh3re")
 	t.Setenv(httpconnector.SecretEnvPrefix+"ELSEWHERE"+httpconnector.SecretDomainsSuffix, "api.example.com")
-	connectorWorker := worker.New(connectorClient, httpconnector.TaskQueue, worker.Options{})
+	connectorWorker := worker.New(connectorClient, connectorTaskQueue, worker.Options{})
 	registerConnector(t, connectorWorker)
 	require.NoError(t, connectorWorker.Start())
 	t.Cleanup(connectorWorker.Stop)
@@ -241,7 +245,7 @@ func TestEndToEnd_Sync(t *testing.T) {
 
 	t.Setenv(httpconnector.ModeEnvVar, "sync")
 	t.Setenv(httpconnector.AllowedDomainsEnvVar, "127.0.0.1")
-	connectorWorker := worker.New(server.Client(), httpconnector.TaskQueue, worker.Options{})
+	connectorWorker := worker.New(server.Client(), connectorTaskQueue, worker.Options{})
 	registerConnector(t, connectorWorker)
 	require.NoError(t, connectorWorker.Start())
 	t.Cleanup(connectorWorker.Stop)
@@ -391,7 +395,7 @@ func startDevServer(ctx context.Context, t *testing.T) *testsuite.DevServer {
 			Name: testcaller.EndpointName,
 			Target: &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_Worker_{Worker: &nexuspb.EndpointTarget_Worker{
 				Namespace: connectorNamespace,
-				TaskQueue: httpconnector.TaskQueue,
+				TaskQueue: connectorTaskQueue,
 			}}},
 		},
 	})
@@ -410,13 +414,15 @@ func TestEndToEnd_EncryptedRequest(t *testing.T) {
 
 	// The Outbound Connector's client options, loaded as it loads them, with the codec server set
 	// as it would be in its environment.
-	opts, err := temporalclient.Options(codectest.Server(t))
+	env := codectest.Server(t)
+	env["TEMPORAL_NAMESPACE"] = connectorNamespace
+	opts, err := temporalclient.Options(env)
 	require.NoError(t, err)
 	require.Equal(t, connectorNamespace, opts.Namespace)
 	connectorClient, err := client.NewClientFromExisting(server.Client(), opts)
 	require.NoError(t, err)
 	t.Cleanup(connectorClient.Close)
-	connectorWorker := worker.New(connectorClient, httpconnector.TaskQueue, worker.Options{})
+	connectorWorker := worker.New(connectorClient, connectorTaskQueue, worker.Options{})
 	registerConnector(t, connectorWorker)
 	require.NoError(t, connectorWorker.Start())
 	t.Cleanup(connectorWorker.Stop)
@@ -508,6 +514,7 @@ func TestEndToEnd_EncryptedRequest(t *testing.T) {
 // environment as the program configures itself.
 func registerConnector(t *testing.T, w worker.Registry) {
 	t.Helper()
+	t.Setenv(httpconnector.TaskQueueEnvVar, connectorTaskQueue)
 	vals, err := setup.Outbound.Load(settings.OS())
 	require.NoError(t, err)
 	httpconnector.Register(w, httpconnector.New(setup.Config(vals), settings.OS()))

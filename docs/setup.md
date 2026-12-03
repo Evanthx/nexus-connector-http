@@ -39,9 +39,11 @@ Callers in any namespace reach the Outbound Connector through this endpoint. On 
 
 ## 3. Start the Outbound Connector
 
-Export the domains the Outbound Connector may call and any API keys it should read, then run the Outbound Connector in the same terminal. To work them out in a form and test them first, use the [setup page](#setup-page).
+Export the namespace and task queue the Outbound Connector runs on (step 2's endpoint targets them), the domains it may call, and any API keys it should read, then run the Outbound Connector in the same terminal. To work them out in a form and test them first, use the [setup page](#setup-page).
 
 ```bash
+export TEMPORAL_NAMESPACE=connectors   # required
+export NEXUS_TASK_QUEUE=nexus-connector-http   # required
 export HTTP_CONNECTOR_ALLOWED_DOMAINS="httpbin.org"   # required; see below
 export HTTP_CONNECTOR_SECRET_WEATHER=...   # any secrets callers will name,
 export HTTP_CONNECTOR_SECRET_WEATHER_DOMAINS=api.weatherapi.com   # each with the hosts it may go to
@@ -53,6 +55,8 @@ namespace "connectors", task queue "nexus-connector-http"`:
 
 ```
 Outbound Connector configuration (values marked "default" come from variables that aren't set):
+  Outbound Connector
+    NEXUS_TASK_QUEUE                        nexus-connector-http
   Allowed hosts
     HTTP_CONNECTOR_ALLOWED_DOMAINS          api.weatherapi.com, httpbin.org
   Requests
@@ -62,7 +66,7 @@ Outbound Connector configuration (values marked "default" come from variables th
     HTTP_CONNECTOR_RATE_LIMIT_MINUTES       5m (default)
     HTTP_CONNECTOR_MAX_DURATION_MINUTES     25h (default)
   Temporal
-    namespace                               connectors (default)
+    namespace                               connectors
     address                                 localhost:7233 (default)
     payload codec                           none: payloads go to Temporal as they are, unencrypted (set TEMPORAL_CODEC_ENDPOINT to encrypt them)
 What the Outbound Connector will do:
@@ -97,6 +101,12 @@ Failed to connect to Temporal:
 Set these on the Outbound Connector (`cmd/outbound`). The [setup page](#setup-page) shows the same list and tests your values. The tables below are generated from `setup/settings.go` with `make docs`: change a variable there, not here.
 
 <!-- settings:start -->
+### Outbound Connector
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-http`. There is no default. Give each Outbound Connector in a namespace its own. |
+
 ### Allowed hosts
 
 | Variable | Required | Default | Meaning |
@@ -129,7 +139,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `TEMPORAL_ADDRESS` |  | localhost:7233 | The Temporal frontend's `host:port`; for Temporal Cloud, the namespace's gRPC endpoint. The Temporal SDK's `envconfig` reads this and every variable below as the `temporal` CLI does: each one that is set overrides the profile file's value. See [Connecting to Temporal Cloud or another server](#connecting-to-temporal-cloud-or-another-server). |
-| `TEMPORAL_NAMESPACE` |  | connectors | The namespace the Outbound Connector runs in. The Nexus endpoint must target it and the task queue `nexus-connector-http`. All connectors default to `connectors` and are kept apart by task queue. |
+| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the Outbound Connector runs in. The Nexus endpoint must target it and `NEXUS_TASK_QUEUE`. There is no default: the Outbound Connector won't start unless this or the profile file sets it. |
 | `TEMPORAL_API_KEY` (secret) |  | none | An API key, for a Temporal Cloud namespace that uses API key authentication. Turns on TLS unless `TEMPORAL_TLS` is `false`. |
 | `TEMPORAL_PROFILE` |  | default | The profile to read from the profile file. If it is set and the file has no such profile, the program can't connect; `default` may be missing. |
 | `TEMPORAL_CONFIG_FILE` |  | temporalio/temporal.toml in the user's config directory | The profile file, which `temporal config set` writes. A missing file is fine: only the variables apply. The user's config directory is `~/.config` on Linux (or `$XDG_CONFIG_HOME`) and `~/Library/Application Support` on macOS. |
@@ -170,7 +180,7 @@ make configui    # or: go run ./configui --addr localhost:8090
 and open <http://localhost:8090>. The page shows every variable above with its help and default, and the value set in the terminal you started it from. Secrets show only as set or not set; a secret you type is used for the test only, never shown again or saved. A `TEMPORAL_*` value the profile file sets is shown under its variable, with the file and profile (a secret only as set there); a value typed on the page overrides it. The proxy variables under **Network** are read by Go itself, not the Outbound Connector's code, so the page shows them read-only, as set where you started it, with a proxy's password as `****`; the Test uses them as they are. To change one, set it in your shell and start the page again. It lists each secret already set with its `_DOMAINS` list, and **Add secret and allowed domains** adds a new pair. **Test** checks:
 
 - **Settings**: every variable, as the Outbound Connector checks them at startup, listing every problem at once.
-- **Temporal**: it connects as the Outbound Connector would, then checks that the namespace exists and that a Nexus endpoint targets it and the task queue `nexus-connector-http`. If none does, it shows the command to create one.
+- **Temporal**: it connects as the Outbound Connector would, then checks that the namespace exists and that a Nexus endpoint targets it and `NEXUS_TASK_QUEUE`. If none does, it shows the command to create one.
 - **Outbound Connector**: what the Outbound Connector would allow, that each secret's domains are within `HTTP_CONNECTOR_ALLOWED_DOMAINS`, and, if you give a test request URL, the result of one `GET` sent through the Outbound Connector's own request code, optionally with a secret as a Bearer token.
 
 The page ends with the `export` lines to set, with a `<set NAME>` placeholder for each secret. It never changes the Outbound Connector's environment, and it only answers on localhost.
@@ -179,9 +189,9 @@ The page ends with the `export` lines to set, with a `<set NAME>` placeholder fo
 
 The Outbound Connector, the test caller's worker, and the starter all connect the same way the `temporal` CLI does, using the SDK's `envconfig` package. They read the `TEMPORAL_*` environment variables and the CLI's profile file (`temporal config set` writes it). With neither set, they connect to `localhost:7233`.
 
-The namespace defaults to `connectors` for the Outbound Connector and `http-testcaller` for the test caller. To use another, set `TEMPORAL_NAMESPACE` or the profile file's `namespace`; the environment variable wins. Any namespace works, including `default`.
+The Outbound Connector's namespace and task queue have no default, so a missing setting can't silently send its work to, or share a queue with, another deployment: it won't start without `TEMPORAL_NAMESPACE` (or the profile file's `namespace`; the environment variable wins) and `NEXUS_TASK_QUEUE`. Any namespace works, including `default`. The test caller's namespace defaults to `http-testcaller`.
 
-All Nexus connectors default to the same `connectors` namespace and are kept apart by task queue. This Outbound Connector's task queue is `nexus-connector-http`, and it can't be changed. Copies of this Outbound Connector in one namespace share that queue, so they share the same work: run them with the same configuration, or put them in different namespaces.
+Copies of the Outbound Connector with the same namespace and task queue share the same work: run them with the same configuration. Give each Outbound Connector meant to run separately its own task queue.
 
 Every variable `envconfig` reads is in [Temporal](#temporal) above. A variable that is set overrides the profile file's value. Behind a proxy, the connection to Temporal uses `HTTPS_PROXY` and `NO_PROXY` (see [Network](#network)).
 

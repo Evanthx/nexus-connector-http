@@ -74,6 +74,9 @@ func checkTemporal(ctx context.Context, p Program, env settings.Env) Check {
 		return c
 	}
 	taskQueue := p.TaskQueue(env)
+	if taskQueue == "" {
+		return c // unset: it has no default, and the Settings check says to set it
+	}
 	names, err := endpointsTargeting(ctx, cl, ns, taskQueue)
 	switch {
 	case err != nil:

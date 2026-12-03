@@ -26,9 +26,12 @@ import (
 const pageTitle = "HTTP connector setup"
 
 var programs = []configui.Program{{
-	Settings:                setup.Outbound,
-	ClientOptions:           temporalclient.Options,
-	TaskQueue:               func(settings.Env) string { return httpconnector.TaskQueue },
+	Settings:      setup.Outbound,
+	ClientOptions: temporalclient.Options,
+	TaskQueue: func(env settings.Env) string {
+		q, _ := setup.TaskQueue.Get(env) // "" when unset: the Settings check reports it
+		return q
+	},
 	EndpointName:            "http-endpoint",
 	EndpointDescriptionFile: "./endpoint-description.md",
 	TestFields: []configui.TestField{

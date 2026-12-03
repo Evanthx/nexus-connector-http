@@ -16,7 +16,6 @@ import (
 
 	"github.com/temporalio/nexus-connector-http/httpconnector"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
-	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/temporalclient"
 )
 
 // Outbound is the Outbound Connector's process and every environment variable it reads, in the
@@ -26,6 +25,7 @@ var Outbound = &settings.Program{
 	Name:    "Outbound Connector",
 	Command: "go run ./cmd/outbound",
 	Sections: []*settings.Section{
+		{Title: "Outbound Connector", Variables: []*settings.Variable{TaskQueue.Variable}},
 		{Title: "Allowed hosts", Variables: []*settings.Variable{allowedDomainsSetting.Variable}},
 		{Title: "Secrets", Families: []*settings.Family{secretsFamily.Family}},
 		{Title: "Requests", Variables: []*settings.Variable{
@@ -40,6 +40,7 @@ var Outbound = &settings.Program{
 // Config is the Outbound Connector's configuration in vals, which Outbound.Load made.
 func Config(vals *settings.Values) httpconnector.Config {
 	return httpconnector.Config{
+		TaskQueue:       TaskQueue.From(vals),
 		Mode:            modeSetting.From(vals),
 		AllowedDomains:  allowedDomainsSetting.From(vals),
 		AllowRedirects:  allowRedirectsSetting.From(vals),
@@ -53,11 +54,18 @@ func Config(vals *settings.Values) httpconnector.Config {
 // temporalSection is the Temporal variables. The Temporal SDK's envconfig reads them, so they have
 // no check here.
 var temporalSection = settings.Temporal{
-	Namespace: temporalclient.DefaultNamespace,
-	NamespaceHelp: "The namespace the Outbound Connector runs in. The Nexus endpoint must target it and the task queue " +
-		"`" + httpconnector.TaskQueue + "`. All connectors default to `" + temporalclient.DefaultNamespace + "` and are kept apart by task queue.",
+	NamespaceHelp: "The namespace the Outbound Connector runs in. The Nexus endpoint must target it and `" + httpconnector.TaskQueueEnvVar +
+		"`. There is no default: the Outbound Connector won't start unless this or the profile file sets it.",
 	Docs: "See [Connecting to Temporal Cloud or another server](#connecting-to-temporal-cloud-or-another-server).",
 }.Section()
+
+// TaskQueue is the task queue the Outbound Connector polls. It has no default.
+var TaskQueue = settings.Define(settings.Variable{
+	Name:     httpconnector.TaskQueueEnvVar,
+	Required: "yes",
+	Help: "The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-http`. " +
+		"There is no default. Give each Outbound Connector in a namespace its own.",
+}, settings.RequiredText(httpconnector.TaskQueueEnvVar, "the task queue the Outbound Connector's Nexus endpoint targets"))
 
 var allowedDomainsSetting = settings.Define(settings.Variable{
 	Name:     httpconnector.AllowedDomainsEnvVar,

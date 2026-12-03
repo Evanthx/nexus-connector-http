@@ -14,9 +14,9 @@ import (
 	"go.temporal.io/sdk/client"
 )
 
-// env is an environment with no Temporal profile file and vars.
+// env is an environment with no Temporal profile file, the namespace ns, and vars.
 func env(t *testing.T, vars settings.Map) settings.Map {
-	m := settings.Map{"TEMPORAL_CONFIG_FILE": filepath.Join(t.TempDir(), "none.toml")}
+	m := settings.Map{"TEMPORAL_CONFIG_FILE": filepath.Join(t.TempDir(), "none.toml"), "TEMPORAL_NAMESPACE": "ns"}
 	for k, v := range vars {
 		m[k] = v
 	}
@@ -32,11 +32,24 @@ func TestProblems_ReportsEveryProblem(t *testing.T) {
 	s.Add("Never shown", nil)
 	opts, c := s.Temporal()
 	require.Nil(t, c)
-	require.Equal(t, "connectors", opts.Namespace, "the namespace default applies")
+	require.Equal(t, "ns", opts.Namespace)
 	require.EqualError(t, s.Problems(), "The Outbound Connector can't start:\n"+
 		"Invalid Outbound Connector configuration:\n  - set TOKEN\n  - SIZE must be a number\n"+
 		"Failed to connect to Stripe:\n  - bad key\n"+
 		"Failed to connect to Temporal:\n  - connection refused")
+}
+
+// A missing namespace is a startup problem, reported with the rest; nothing dials Temporal.
+func TestProblems_NamespaceRequired(t *testing.T) {
+	s := New("Outbound Connector", settings.Map{"TEMPORAL_CONFIG_FILE": filepath.Join(t.TempDir(), "none.toml")})
+	s.Dial = func(client.Options) (client.Client, error) { t.Fatal("dialed without a namespace"); return nil, nil }
+	s.Config(errors.New("set TOKEN"))
+	_, c := s.Temporal()
+	require.Nil(t, c)
+	require.EqualError(t, s.Problems(), "The Outbound Connector can't start:\n"+
+		"Invalid Outbound Connector configuration:\n  - set TOKEN\n"+
+		"Failed to load Temporal client configuration:\n"+
+		"  - set TEMPORAL_NAMESPACE: the namespace the program runs in (or set namespace in the Temporal profile file)")
 }
 
 func TestProblems_NoneIsNil(t *testing.T) {

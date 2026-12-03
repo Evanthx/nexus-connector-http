@@ -72,7 +72,7 @@ curl --include \
 temporal activity result --namespace connectors --activity-id http-my-request-1
 ```
 
-In activity mode (the default), the response is `201 Created` with an operation token, and `temporal activity result` waits for the result. The activity ID is `http-` plus the request ID you send. In sync mode, the response is the result itself, and there is no activity to ask for it.
+In activity mode (the default), the response is `201 Created` with an operation token, and `temporal activity result`, in the Outbound Connector's namespace (its `TEMPORAL_NAMESPACE`), waits for the result. The activity ID is `http-` plus the request ID you send. In sync mode, the response is the result itself, and there is no activity to ask for it.
 
 ## Options
 
@@ -94,6 +94,8 @@ Every field of `RequestInput`. A request with an unknown field or an unlisted me
 ## API keys and secrets
 
 API keys never enter the request input or workflow history. A request names an environment variable on the Outbound Connector (`apiKeyEnvVar`), and the Outbound Connector reads it at request time. `apiKeyParam` says where the key goes in the request: a named query parameter, or, if unset, the `Authorization` header. In the header it is the basic auth password when the request has a `username` (for APIs such as Twilio and Mailgun that pair an account name with a secret), and otherwise a `Bearer` token.
+
+**Don't put a credential in the request itself.** A password, token or key written into `url` (including `https://user:pass@host` or a token in the path), a header's value, `queryParams` or `body` is sent as-is and stored in workflow history as plain text, unless payloads are [encrypted](encryption.md). The Outbound Connector redacts only secrets it reads from its own variables, so it won't hide these in responses or errors either. Use a `HTTP_CONNECTOR_SECRET_*` variable for every credential.
 
 The variable's name must start with `HTTP_CONNECTOR_SECRET_`. Without that prefix, any caller could cause the Outbound Connector to forward any environment variable (such as its Temporal API key) to a URL the caller controls.
 

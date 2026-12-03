@@ -2,8 +2,8 @@
 // service and the Request activity its operation starts.
 //
 // It connects with the standard Temporal client configuration: the TEMPORAL_* environment
-// variables and the profile file the temporal CLI uses. The namespace defaults to
-// connectors. Every variable it reads is listed in setup.Outbound.
+// variables and the profile file the temporal CLI uses. The namespace and the task queue have no
+// default: it won't start without them. Every variable it reads is listed in setup.Outbound.
 package main
 
 import (
@@ -35,7 +35,7 @@ func main() {
 	defer c.Close()
 
 	connector := httpconnector.New(cfg, env)
-	w := worker.New(c, httpconnector.TaskQueue, worker.Options{})
+	w := worker.New(c, cfg.TaskQueue, worker.Options{})
 	httpconnector.Register(w, connector)
 
 	log.Print(connector.Report(opts))
@@ -46,7 +46,7 @@ func main() {
 		}
 		log.Fatal(err)
 	}
-	log.Printf("Starting worker on namespace %q, task queue %q", opts.Namespace, httpconnector.TaskQueue)
+	log.Printf("Starting worker on namespace %q, task queue %q", opts.Namespace, cfg.TaskQueue)
 	if err := w.Run(worker.InterruptCh()); err != nil {
 		log.Fatalf("Worker exited with error: %v", err)
 	}

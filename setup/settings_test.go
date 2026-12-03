@@ -17,6 +17,7 @@ const (
 	maxDuration    = httpconnector.MaxDurationEnvVar
 	mode           = httpconnector.ModeEnvVar
 	secretPrefix   = httpconnector.SecretEnvPrefix
+	taskQueue      = httpconnector.TaskQueueEnvVar
 	domainsSuffix  = httpconnector.SecretDomainsSuffix
 )
 
@@ -29,12 +30,12 @@ func load(env settings.Map) (httpconnector.Config, error) {
 	return Config(vals), nil
 }
 
-// With only the required variable set, every other setting is its default.
+// With only the required variables set, every other setting is its default.
 func TestConfig_Defaults(t *testing.T) {
-	cfg, err := load(settings.Map{allowedDomains: "example.com"})
+	cfg, err := load(settings.Map{allowedDomains: "example.com", taskQueue: "q"})
 	require.NoError(t, err)
 	require.Equal(t, httpconnector.Config{
-		Mode:            httpconnector.ModeActivity,
+		TaskQueue: "q", Mode: httpconnector.ModeActivity,
 		AllowedDomains:  []string{"example.com"},
 		AttemptTimeout:  60 * time.Second,
 		RateLimitWindow: 5 * time.Minute,
@@ -50,6 +51,7 @@ func TestConfig_ReadsOnlyItsEnv(t *testing.T) {
 	t.Setenv(mode, "activity")
 	cfg, err := load(settings.Map{
 		mode:                                  "sync",
+		taskQueue:                             "from-the-env",
 		allowedDomains:                        "example.com",
 		rateLimit:                             "7",
 		maxDuration:                           "8",
@@ -60,6 +62,7 @@ func TestConfig_ReadsOnlyItsEnv(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, httpconnector.Config{
+		TaskQueue:       "from-the-env",
 		Mode:            httpconnector.ModeSync,
 		AllowedDomains:  []string{"example.com"},
 		AllowRedirects:  true,
@@ -76,6 +79,12 @@ func TestLoad_ReportsEveryInvalidValue(t *testing.T) {
 	for _, name := range []string{rateLimit, allowedDomains, allowRedirects, maxDuration} {
 		require.ErrorContains(t, err, name)
 	}
+}
+
+// The task queue has no default: unset, the Outbound Connector won't start.
+func TestTaskQueue_Required(t *testing.T) {
+	_, err := load(settings.Map{allowedDomains: "example.com"})
+	require.EqualError(t, err, "set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets")
 }
 
 func TestAllowedDomains(t *testing.T) {

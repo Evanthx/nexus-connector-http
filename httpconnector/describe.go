@@ -21,6 +21,7 @@ func (a *HTTPActivities) Report(temporal client.Options) string {
 		domains = strings.Join(a.domains, ", ")
 	}
 	sections := []report.Section{
+		{Title: "Outbound Connector", Settings: []report.Setting{{Name: TaskQueueEnvVar, Value: a.taskQueue}}},
 		{Title: "Allowed hosts", Settings: []report.Setting{{Name: AllowedDomainsEnvVar, Value: domains}}},
 		{Title: "Requests", Settings: []report.Setting{
 			report.Env(a.env, ModeEnvVar, a.mode),
@@ -32,7 +33,7 @@ func (a *HTTPActivities) Report(temporal client.Options) string {
 		temporalclient.Section(a.env, temporal),
 	}
 	behavior := append([]string{fmt.Sprintf("Serve the HTTPService Nexus service, with the operation request, and run requests on "+
-		"the task queue %q: point the Outbound Connector's Nexus endpoint at it.", TaskQueue), a.modeLine()}, a.Describe()...)
+		"the task queue %q: point the Outbound Connector's Nexus endpoint at it.", a.taskQueue), a.modeLine()}, a.Describe()...)
 	return report.Format("Outbound Connector", sections, behavior)
 }
 

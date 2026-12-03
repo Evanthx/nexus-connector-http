@@ -68,7 +68,7 @@ func (s *Startup) Config(err error) {
 }
 
 // Temporal loads the Temporal client options from the environment (temporalclient.Options: the
-// TEMPORAL_* variables, the profile file, the namespace default and the payload codec) and
+// TEMPORAL_* variables, the profile file, which must set the namespace, and the payload codec) and
 // connects, recording any problem. The client is nil if either failed.
 func (s *Startup) Temporal() (client.Options, client.Client) {
 	opts, err := temporalclient.Options(s.env)
