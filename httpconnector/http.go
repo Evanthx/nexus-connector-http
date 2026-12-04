@@ -1,8 +1,7 @@
 // Package httpconnector is the HTTP connector: a Nexus service whose one operation, request,
 // makes an HTTP request. Send is the request itself, with no Temporal context needed. The
-// operation runs it one of two ways, by Config.Mode: backed by a standalone activity, Request,
-// which the operation starts and completes with (ModeActivity, the default); or within the Nexus
-// request, with no activity (ModeSync, RequestSync). There is no handler workflow either way.
+// operation runs it as a standalone activity, Request, which the operation starts and completes
+// with. There is no handler workflow.
 package httpconnector
 
 import (
@@ -32,12 +31,11 @@ import (
 // It is required: there is no default, so two deployments never share one by accident.
 const TaskQueueEnvVar = "NEXUS_TASK_QUEUE"
 
-// HTTPActivities is the HTTP connector's calls, Send and its two ways to run, plus the rate-limit
-// cache they share. Register one instance per worker, so every call on that worker shares the
+// HTTPActivities is the HTTP connector's calls, Send and the Request activity that runs it, plus
+// the rate-limit cache they share. Register one instance per worker, so every call on that worker shares the
 // cache.
 type HTTPActivities struct {
 	taskQueue      string // the task queue the Outbound Connector polls (TaskQueueEnvVar)
-	mode           Mode   // how the operation runs each call (ModeEnvVar)
 	lim            *limiter
 	domains        []string      // allowed domains; nil allows any host (DisableAllowlist)
 	allowRedirects bool          // whether redirects are followed
@@ -55,8 +53,6 @@ type HTTPActivities struct {
 type Config struct {
 	// TaskQueue is the task queue the Outbound Connector polls (TaskQueueEnvVar).
 	TaskQueue string
-	// Mode is how the request operation runs each call (ModeEnvVar); "" is ModeActivity.
-	Mode Mode
 	// AllowedDomains are the hosts requests may go to, each with its subdomains
 	// (AllowedDomainsEnvVar), lower case; nil allows any host (DisableAllowlist).
 	AllowedDomains []string
@@ -77,13 +73,8 @@ type Config struct {
 // New returns HTTPActivities with cfg and an empty rate-limit cache. Requests' secrets are read
 // from env when a request names one.
 func New(cfg Config, env settings.Env) *HTTPActivities {
-	mode := cfg.Mode
-	if mode == "" {
-		mode = ModeActivity
-	}
 	return &HTTPActivities{
 		taskQueue:      cfg.TaskQueue,
-		mode:           mode,
 		lim:            newLimiter(cfg.RateLimitWindow),
 		domains:        cfg.AllowedDomains,
 		allowRedirects: cfg.AllowRedirects,
@@ -94,13 +85,10 @@ func New(cfg Config, env settings.Env) *HTTPActivities {
 	}
 }
 
-// Register registers the HTTPService Nexus service on w, with a's Mode. Everything uses a, so
-// every call on the worker shares one rate-limit cache.
+// Register registers the HTTPService Nexus service and the Request activity on w. Everything uses
+// a, so every call on the worker shares one rate-limit cache.
 //
-// With ModeSync, the request operation is synchronous: RequestSync makes one attempt within the
-// Nexus request, and the caller's server retries a retryable failure. Nothing else is registered.
-//
-// With ModeActivity, the request operation rejects a request that can't be made, whose host isn't an allowed
+// The request operation rejects a request that can't be made, whose host isn't an allowed
 // domain (see CheckDomain), that names a secret its host may not be sent (see CheckSecretDomains),
 // or for which the caller's Nexus operation has too little time left
 // (see ScheduleToClose), with a BadRequest handler error, without starting an activity; otherwise
@@ -109,14 +97,6 @@ func New(cfg Config, env settings.Env) *HTTPActivities {
 // reaches the same activity.
 func Register(w worker.Registry, a *HTTPActivities) {
 	svc := nexus.NewService(httpapi.HTTPService.ServiceName)
-	if a.mode == ModeSync {
-		svc.MustRegister(nexus.NewSyncOperation(httpapi.HTTPService.Request.Name(),
-			func(ctx context.Context, req httpapi.RequestInput, _ nexus.StartOperationOptions) (httpapi.RequestOutput, error) {
-				return a.RequestSync(ctx, req)
-			}))
-		w.RegisterNexusService(svc)
-		return
-	}
 	op := temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[httpapi.RequestInput, httpapi.RequestOutput]{
 		Name: httpapi.HTTPService.Request.Name(),
 		Start: func(
@@ -148,11 +128,6 @@ func Register(w worker.Registry, a *HTTPActivities) {
 	svc.MustRegister(op)
 	w.RegisterNexusService(svc)
 	w.RegisterActivity(a.Request)
-}
-
-// Mode is how the request operation runs each call (ModeEnvVar).
-func (a *HTTPActivities) Mode() Mode {
-	return a.mode
 }
 
 // The retry policy backs off from backoffInitial, three times longer each attempt, up to
@@ -210,16 +185,15 @@ func categorizeError(status int) string {
 	return ErrorTypeClientError
 }
 
-// Request is the activity behind the request operation in ModeActivity: Send, once per activity
+// Request is the activity behind the request operation: Send, once per activity
 // attempt. The activity's retry policy and the errors' NextRetryDelay do the retrying.
 func (a *HTTPActivities) Request(ctx context.Context, req httpapi.RequestInput) (httpapi.RequestOutput, error) {
 	return a.Send(ctx, req)
 }
 
-// Send makes one HTTP attempt. It needs no Temporal context: an activity (Request), a synchronous
-// Nexus handler (RequestSync), or a library caller can run it. Its errors are ApplicationErrors
-// whose types and NextRetryDelay say how to retry; an activity returns them as they are, and
-// HandlerError turns them into a Nexus handler's.
+// Send makes one HTTP attempt. It needs no Temporal context: an activity (Request) or a library
+// caller can run it. Its errors are ApplicationErrors whose types and NextRetryDelay say how to
+// retry; an activity returns them as they are.
 //
 //   - A request that can't be made, whose host isn't an allowed domain, or that names a secret
 //     its host may not be sent, fails with InvalidRequest, without being sent.
