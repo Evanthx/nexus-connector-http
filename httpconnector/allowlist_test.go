@@ -38,7 +38,7 @@ func TestCheckDomain(t *testing.T) {
 	}
 }
 
-// A request to a host that isn't allowed fails with InvalidRequest without being sent, and one
+// A request to a host that isn't allowed fails, not retried, without being sent, and one
 // that is allowed is sent.
 func TestRequest_DomainNotAllowed(t *testing.T) {
 	srv, hits := countingServer(t, http.StatusOK, "ok")
@@ -47,7 +47,7 @@ func TestRequest_DomainNotAllowed(t *testing.T) {
 	a.domains = []string{"example.com"}
 	_, err := runRequest(t, a, httpapi.RequestInput{URL: srv.URL})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeInvalidRequest, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	require.Contains(t, ae.Message(), `domain "127.0.0.1" is not on the Outbound Connector's list of allowed domains (`+AllowedDomainsEnvVar+")")
 	require.Zero(t, hits.Load())
@@ -70,7 +70,7 @@ func redirectingServer(t *testing.T, target string) *httptest.Server {
 }
 
 // A redirect to a host that isn't an allowed domain isn't followed: the call fails, without a
-// retry, with a ClientError that names the host, and the redirect's status and Location in its
+// retry, with an error that names the host, and the redirect's status and Location in its
 // details. The target never gets the request.
 func TestRequest_RedirectOffAllowlistIsNotFollowed(t *testing.T) {
 	target, hits := countingServer(t, http.StatusOK, "ok")
@@ -83,7 +83,7 @@ func TestRequest_RedirectOffAllowlistIsNotFollowed(t *testing.T) {
 
 	_, err := runRequest(t, a, httpapi.RequestInput{URL: srv.URL})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeClientError, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	require.Equal(t, srv.URL+` redirected to "localhost", which is not on the Outbound Connector's list of allowed domains (`+
 		AllowedDomainsEnvVar+"), so the redirect wasn't followed", ae.Message())

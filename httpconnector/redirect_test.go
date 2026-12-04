@@ -11,7 +11,7 @@ import (
 	"github.com/temporalio/nexus-connector-http/generated/httpapi"
 )
 
-// By default no redirect is followed, even to the same host: the 3xx fails as a ClientError with
+// By default no redirect is followed, even to the same host: the 3xx fails, not retried, with
 // its response, and its target never gets the request.
 func TestRequest_RedirectsOffByDefault(t *testing.T) {
 	target, hits := countingServer(t, http.StatusOK, "ok")
@@ -19,7 +19,7 @@ func TestRequest_RedirectsOffByDefault(t *testing.T) {
 
 	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeClientError, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	var out httpapi.RequestOutput
 	require.NoError(t, ae.Details(&out))
@@ -29,7 +29,7 @@ func TestRequest_RedirectsOffByDefault(t *testing.T) {
 }
 
 // Any header, not only Authorization, can name a secret variable: the variable's value is sent,
-// and an echo of it is redacted. An unset variable fails with InvalidRequest without sending.
+// and an echo of it is redacted. An unset variable fails, not retried, without sending.
 func TestRequest_HeaderNamesSecret(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +51,7 @@ func TestRequest_HeaderNamesSecret(t *testing.T) {
 		Headers: &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{"X-Api-Key": SecretEnvPrefix + "UNSET"}},
 	})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeInvalidRequest, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.Contains(t, ae.Message(), SecretEnvPrefix+"UNSET")
 }
 

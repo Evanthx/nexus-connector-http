@@ -7,7 +7,7 @@ import (
 
 // AllowRedirectsEnvVar names the environment variable on the Outbound Connector that decides whether
 // requests follow redirects: true or false (any value strconv.ParseBool accepts). Unset or empty,
-// they don't, even within the same host, and a 3xx fails as a ClientError with its response, so
+// they don't, even within the same host, and a 3xx fails, not retried, with its response, so
 // the caller can see its Location. When true, see checkRedirect.
 const AllowRedirectsEnvVar = "HTTP_CONNECTOR_ALLOW_REDIRECTS"
 
@@ -15,14 +15,14 @@ const AllowRedirectsEnvVar = "HTTP_CONNECTOR_ALLOW_REDIRECTS"
 // from secretHeaderVars, were filled from the Outbound Connector's secret variables.
 //
 // Unless AllowRedirectsEnvVar is true, no redirect is followed: Request gets the 3xx itself as
-// the response, which fails as a ClientError. Otherwise it is http.Client's default policy (at
+// the response, which fails, not retried. Otherwise it is http.Client's default policy (at
 // most 10 redirects, enforced here because setting CheckRedirect replaces it), except:
 //
 //   - A redirect from https to http isn't followed: http.Client alone would follow it and send
-//     the Authorization header in plaintext. The 3xx fails as a ClientError, as above.
+//     the Authorization header in plaintext. The 3xx fails, as above.
 //   - A redirect to a host that isn't an allowed domain (AllowedDomainsEnvVar) isn't followed, so
 //     an allowed site can't send the request elsewhere. It fails with a redirectNotAllowedError,
-//     which Request turns into a ClientError naming the host.
+//     which Send turns into a non-retryable error naming the host.
 //   - Referer is never sent: http.Client sets it to the previous URL, query included, which would
 //     carry an apiKeyParam key to the next host.
 //   - Once a redirect leaves the original host and its subdomains, the secret headers are dropped
@@ -71,7 +71,7 @@ func leftSite(req *http.Request, via []*http.Request) bool {
 }
 
 // redirectNotAllowedError is checkRedirect's error for a redirect to a host that isn't an allowed
-// domain. Request turns it into a ClientError.
+// domain. Send turns it into a non-retryable error.
 type redirectNotAllowedError struct {
 	host string
 }

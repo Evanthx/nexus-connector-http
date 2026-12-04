@@ -229,7 +229,7 @@ func TestTest_ConnectorProblems(t *testing.T) {
 	require.False(t, resp.OK)
 	require.Equal(t, []string{
 		stripeDomains + ` lists "api.stripe.com", which isn't within ` + httpconnector.AllowedDomainsEnvVar + ", so the Outbound Connector won't call it",
-		`GET https://not-allowed.test/: InvalidRequest: domain "not-allowed.test" is not on the Outbound Connector's list of allowed domains (` +
+		`GET https://not-allowed.test/: domain "not-allowed.test" is not on the Outbound Connector's list of allowed domains (` +
 			httpconnector.AllowedDomainsEnvVar + ")",
 	}, ct.CheckTitled(t, resp, "Outbound Connector").Problems)
 }

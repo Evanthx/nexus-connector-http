@@ -148,7 +148,7 @@ func TestValidate_ListIsNotASecret(t *testing.T) {
 }
 
 // Request itself refuses a secret its host may not be sent, without sending anything, as a
-// non-retryable InvalidRequest: the path a library caller such as nexus-connector-openapi takes.
+// non-retryable error: the path a library caller such as nexus-connector-openapi takes.
 func TestRequest_SecretNotSentToOtherHost(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
 	srv, hits := countingServer(t, http.StatusOK, "ok")
@@ -156,7 +156,7 @@ func TestRequest_SecretNotSentToOtherHost(t *testing.T) {
 	a.secretDomains[testSecretVar] = []string{"api.example.com"}
 	_, err := runRequest(t, a, httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new(testSecretVar)})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeInvalidRequest, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	require.Contains(t, ae.Message(), testSecretVar+` may not be sent to "127.0.0.1"`)
 	require.NotContains(t, ae.Message(), "s3cr3t")
@@ -190,7 +190,7 @@ func TestRequest_HeaderNamesDifferingInCaseRefused(t *testing.T) {
 	// Map order is random, so try enough times that each order comes up.
 	for range 50 {
 		_, err := runRequest(t, a, req)
-		require.Equal(t, ErrorTypeInvalidRequest, appErr(t, err).Type())
+		requireKind(t, kindFinal, appErr(t, err))
 	}
 	require.Zero(t, hits.Load(), "nothing sent")
 

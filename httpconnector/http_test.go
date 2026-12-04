@@ -88,6 +88,31 @@ func appErr(t *testing.T, err error) *temporal.ApplicationError {
 	return ae
 }
 
+// requireKind asserts that ae is a connector error of kind: an empty Type, NonRetryable only for
+// kindFinal, NextRetryDelay only for kindRateLimited, and exactly one detail, a RequestOutput,
+// which it returns.
+func requireKind(t *testing.T, kind failureKind, ae *temporal.ApplicationError) httpapi.RequestOutput {
+	t.Helper()
+	require.Empty(t, ae.Type(), "connector errors have no Type")
+	require.Equal(t, kind == kindFinal, ae.NonRetryable(), "NonRetryable")
+	if kind == kindRateLimited {
+		require.Positive(t, ae.NextRetryDelay(), "NextRetryDelay")
+	} else {
+		require.Zero(t, ae.NextRetryDelay(), "NextRetryDelay")
+	}
+	var out httpapi.RequestOutput
+	require.NoError(t, ae.Details(&out), "a RequestOutput detail")
+	// Decoded details ignore a pointer with no detail left for it; details not yet encoded refuse it.
+	const none = "no second detail"
+	extra := httpapi.RequestOutput{Status: none}
+	if err := ae.Details(&out, &extra); err != nil {
+		require.EqualError(t, err, "too many arguments", "exactly one detail")
+	} else {
+		require.Equal(t, none, extra.Status, "exactly one detail")
+	}
+	return out
+}
+
 // countingServer answers every request with status and body, and counts the requests.
 func countingServer(t *testing.T, status int, body string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
@@ -102,34 +127,34 @@ func countingServer(t *testing.T, status int, body string) (*httptest.Server, *a
 }
 
 func TestCategorizeError(t *testing.T) {
-	for status, want := range map[int]string{
-		429: ErrorTypeRateLimited,
-		300: ErrorTypeClientError,
-		304: ErrorTypeClientError,
-		400: ErrorTypeClientError,
-		401: ErrorTypeClientError,
-		404: ErrorTypeClientError,
-		418: ErrorTypeClientError,
-		419: ErrorTypeClientError,
-		422: ErrorTypeClientError,
-		426: ErrorTypeClientError,
-		427: ErrorTypeClientError,
-		428: ErrorTypeClientError,
-		451: ErrorTypeClientError,
-		501: ErrorTypeClientError,
-		505: ErrorTypeClientError,
-		511: ErrorTypeClientError,
-		408: ErrorTypeTransient,
-		409: ErrorTypeTransient,
-		420: ErrorTypeTransient,
-		421: ErrorTypeTransient,
-		423: ErrorTypeTransient,
-		424: ErrorTypeTransient,
-		425: ErrorTypeTransient,
-		500: ErrorTypeTransient,
-		502: ErrorTypeTransient,
-		503: ErrorTypeTransient,
-		504: ErrorTypeTransient,
+	for status, want := range map[int]failureKind{
+		429: kindRateLimited,
+		300: kindFinal,
+		304: kindFinal,
+		400: kindFinal,
+		401: kindFinal,
+		404: kindFinal,
+		418: kindFinal,
+		419: kindFinal,
+		422: kindFinal,
+		426: kindFinal,
+		427: kindFinal,
+		428: kindFinal,
+		451: kindFinal,
+		501: kindFinal,
+		505: kindFinal,
+		511: kindFinal,
+		408: kindRetry,
+		409: kindRetry,
+		420: kindRetry,
+		421: kindRetry,
+		423: kindRetry,
+		424: kindRetry,
+		425: kindRetry,
+		500: kindRetry,
+		502: kindRetry,
+		503: kindRetry,
+		504: kindRetry,
 	} {
 		require.Equal(t, want, categorizeError(status), "status %d", status)
 	}
@@ -227,20 +252,18 @@ func TestRequest_GETAndPOST(t *testing.T) {
 		req        httpapi.RequestInput
 		wantStatus int64
 		wantBody   string
-		wantErr    string // the error type; empty for success
+		wantErr    *failureKind // nil for success
 	}{
-		{"GET succeeds with a short body", get("/greeting"), 200, "hi", ""},
-		{"POST succeeds and returns the created item", post("/items", `{"name":"widget"}`), 201, `{"id":"42","name":"widget"}`, ""},
-		{"GET of a missing resource fails with its body", get("/nothing"), 404, `{"error":"not found"}`, ErrorTypeClientError},
-		{"POST of an invalid item fails with its body", post("/items", `{}`), 400, `{"error":"name is required"}`, ErrorTypeClientError},
-		{"GET of a failing endpoint fails with its body", get("/broken"), 503, "try later", ErrorTypeTransient},
+		{"GET succeeds with a short body", get("/greeting"), 200, "hi", nil},
+		{"POST succeeds and returns the created item", post("/items", `{"name":"widget"}`), 201, `{"id":"42","name":"widget"}`, nil},
+		{"GET of a missing resource fails with its body", get("/nothing"), 404, `{"error":"not found"}`, new(kindFinal)},
+		{"POST of an invalid item fails with its body", post("/items", `{}`), 400, `{"error":"name is required"}`, new(kindFinal)},
+		{"GET of a failing endpoint fails with its body", get("/broken"), 503, "try later", new(kindRetry)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := runRequest(t, newWithWindow(testWindow), tc.req)
-			if tc.wantErr != "" {
-				ae := appErr(t, err)
-				require.Equal(t, tc.wantErr, ae.Type())
-				require.NoError(t, ae.Details(&resp))
+			if tc.wantErr != nil {
+				resp = requireKind(t, *tc.wantErr, appErr(t, err))
 			} else {
 				require.NoError(t, err)
 			}
@@ -253,37 +276,35 @@ func TestRequest_GETAndPOST(t *testing.T) {
 func TestRequest_Classifies(t *testing.T) {
 	for _, tc := range []struct {
 		status       int
-		wantType     string
+		wantKind     failureKind
 		wantNonRetry bool
 	}{
-		{429, ErrorTypeRateLimited, false}, // retried after the window via NextRetryDelay
-		{401, ErrorTypeClientError, true},
-		{404, ErrorTypeClientError, true},
-		{408, ErrorTypeTransient, false},
-		{500, ErrorTypeTransient, false},
+		{429, kindRateLimited, false}, // retried after the window via NextRetryDelay
+		{401, kindFinal, true},
+		{404, kindFinal, true},
+		{408, kindRetry, false},
+		{500, kindRetry, false},
 	} {
 		srv, _ := countingServer(t, tc.status, "why")
 		_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL})
 		ae := appErr(t, err)
-		require.Equal(t, tc.wantType, ae.Type(), "status %d", tc.status)
+		resp := requireKind(t, tc.wantKind, ae)
 		require.Equal(t, tc.wantNonRetry, ae.NonRetryable(), "status %d", tc.status)
 
-		var resp httpapi.RequestOutput
-		require.NoError(t, ae.Details(&resp), "status %d", tc.status)
 		require.Equal(t, int64(tc.status), resp.StatusCode)
 		require.Equal(t, "why", resp.Body)
 	}
 }
 
-// A server that can't be reached fails with a retryable Transient error.
-func TestRequest_NetworkFailureIsTransient(t *testing.T) {
+// A server that can't be reached fails with a retryable error.
+func TestRequest_NetworkFailureIsRetryable(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
 
 	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: url})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeTransient, ae.Type())
+	requireKind(t, kindRetry, ae)
 	require.False(t, ae.NonRetryable())
 }
 
@@ -293,8 +314,8 @@ func shortRequests(a *HTTPActivities) *HTTPActivities {
 	return a
 }
 
-// A server slower than the request timeout fails with a retryable Transient error.
-func TestRequest_TimeoutIsTransient(t *testing.T) {
+// A server slower than the request timeout fails with a retryable error.
+func TestRequest_TimeoutIsRetryable(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -308,15 +329,15 @@ func TestRequest_TimeoutIsTransient(t *testing.T) {
 	start := time.Now()
 	_, err := runRequest(t, shortRequests(newWithWindow(testWindow)), httpapi.RequestInput{URL: srv.URL})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeTransient, ae.Type())
+	requireKind(t, kindRetry, ae)
 	require.False(t, ae.NonRetryable())
 	require.Equal(t, fmt.Sprintf("calling %s: no response within 1s", srv.URL), ae.Message())
 	require.Less(t, time.Since(start), 3*time.Second, "the request times out, not the attempt")
 }
 
 // A response whose body is still arriving when the request timeout runs out fails with a retryable
-// Transient error that names the timeout.
-func TestRequest_BodyTimeoutIsTransient(t *testing.T) {
+// error that names the timeout.
+func TestRequest_BodyTimeoutIsRetryable(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "partial")
@@ -332,31 +353,31 @@ func TestRequest_BodyTimeoutIsTransient(t *testing.T) {
 	start := time.Now()
 	_, err := runRequest(t, shortRequests(newWithWindow(testWindow)), httpapi.RequestInput{URL: srv.URL})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeTransient, ae.Type())
+	requireKind(t, kindRetry, ae)
 	require.False(t, ae.NonRetryable())
 	require.Equal(t, fmt.Sprintf("reading the response from %s: not finished within 1s", srv.URL), ae.Message())
 	require.Less(t, time.Since(start), 3*time.Second, "the request times out, not the attempt")
 }
 
-// A TLS certificate that doesn't verify fails with a non-retryable ClientError: the next attempt
+// A TLS certificate that doesn't verify fails with a non-retryable error: the next attempt
 // would get the same certificate.
-func TestRequest_BadCertificateIsClientError(t *testing.T) {
+func TestRequest_BadCertificateIsNonRetryable(t *testing.T) {
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
 	defer srv.Close()
 
 	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeClientError, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	require.Contains(t, ae.Message(), "tls: failed to verify certificate")
 }
 
-// A request that can't be made fails with a non-retryable InvalidRequest, without being sent.
+// A request that can't be made fails with a non-retryable error, without being sent.
 func TestRequest_InvalidRequestIsNotSent(t *testing.T) {
 	srv, hits := countingServer(t, 200, "")
 	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL, APIKeyParam: new("key")})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeInvalidRequest, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	require.Zero(t, hits.Load())
 }
@@ -369,10 +390,10 @@ func TestRequest_InvalidBeatsRateLimit(t *testing.T) {
 	a.lim.mark(RateLimitKey(req), time.Now(), a.lim.ttl)
 
 	_, err := runRequest(t, a, req)
-	require.Equal(t, ErrorTypeInvalidRequest, appErr(t, err).Type())
+	requireKind(t, kindFinal, appErr(t, err))
 }
 
-// A live cache entry fails the call with RateLimited without sending it, and the next attempt
+// A live cache entry fails the call without sending it, and the next attempt
 // waits until the entry expires.
 func TestRequest_GateBlocksWhenCached(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
@@ -383,7 +404,7 @@ func TestRequest_GateBlocksWhenCached(t *testing.T) {
 
 	_, err := runRequest(t, a, req)
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeRateLimited, ae.Type())
+	requireKind(t, kindRateLimited, ae)
 	require.False(t, ae.NonRetryable())
 	require.Zero(t, hits.Load())
 	require.InDelta(t, testWindow-20*time.Second, ae.NextRetryDelay(), float64(2*time.Second))
@@ -399,7 +420,7 @@ func TestRequest_429CachesKey(t *testing.T) {
 
 	_, err := runRequest(t, a, req)
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeRateLimited, ae.Type())
+	requireKind(t, kindRateLimited, ae)
 	require.Equal(t, testWindow, ae.NextRetryDelay())
 	require.Positive(t, a.lim.remaining(key, time.Now()))
 }
@@ -436,7 +457,7 @@ func TestRequest_429RetryAfter(t *testing.T) {
 
 			_, err := runRequest(t, a, req)
 			ae := appErr(t, err)
-			require.Equal(t, ErrorTypeRateLimited, ae.Type())
+			requireKind(t, kindRateLimited, ae)
 			// An HTTP date has whole seconds, so it can come out up to a second short.
 			require.InDelta(t, tc.want, ae.NextRetryDelay(), float64(time.Second))
 			require.InDelta(t, tc.want, a.lim.remaining(RateLimitKey(req), time.Now()), float64(time.Second))
@@ -457,7 +478,7 @@ func TestRequest_WindowStartsAtThe429(t *testing.T) {
 	req := httpapi.RequestInput{URL: srv.URL}
 
 	_, err := runRequest(t, a, req)
-	require.Equal(t, ErrorTypeRateLimited, appErr(t, err).Type())
+	requireKind(t, kindRateLimited, appErr(t, err))
 	require.Greater(t, a.lim.remaining(RateLimitKey(req), time.Now()), testWindow-slow/2)
 }
 
@@ -500,7 +521,7 @@ func TestRequest_429LimitsOnlyItsOwnKey(t *testing.T) {
 	bobOnA := httpapi.RequestInput{URL: srv.URL + "/a", Username: new("bob"), APIKeyEnvVar: new(testSecretVar)}
 
 	_, err := runRequest(t, a, bobOnA)
-	require.Equal(t, ErrorTypeRateLimited, appErr(t, err).Type())
+	requireKind(t, kindRateLimited, appErr(t, err))
 
 	for name, req := range map[string]httpapi.RequestInput{
 		"another user, same URL":   {URL: srv.URL + "/a", Username: new("alice"), APIKeyEnvVar: new(testSecretVar)},
@@ -513,15 +534,15 @@ func TestRequest_429LimitsOnlyItsOwnKey(t *testing.T) {
 	}
 
 	_, err = runRequest(t, a, bobOnA)
-	require.Equal(t, ErrorTypeRateLimited, appErr(t, err).Type())
+	requireKind(t, kindRateLimited, appErr(t, err))
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, 1, hits["bob /a"], "the limited key must not be sent again")
 	require.Equal(t, map[string]int{"bob /a": 1, "alice /a": 1, " /a": 2, "bob /b": 1}, hits)
 }
 
-// Transient errors leave the next attempt's delay to the retry policy; RateLimited errors set it
-// to the window.
+// Retryable errors leave the next attempt's delay to the retry policy; rate-limited errors set it
+// to the window with NextRetryDelay.
 func TestRequest_RetryDelays(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -576,7 +597,7 @@ func TestApplyStatus_RemappedRateLimit(t *testing.T) {
 
 	err := runRemapped(t, a, req, http.StatusTooManyRequests)
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeRateLimited, ae.Type())
+	requireKind(t, kindRateLimited, ae)
 	require.Equal(t, testWindow, ae.NextRetryDelay())
 	require.Equal(t, fmt.Sprintf("%s returned status 200, treated as 429", srv.URL), ae.Message())
 	var out httpapi.RequestOutput
@@ -585,28 +606,28 @@ func TestApplyStatus_RemappedRateLimit(t *testing.T) {
 	require.Equal(t, "slow down", out.Body)
 
 	_, err = runRequest(t, a, req)
-	require.Equal(t, ErrorTypeRateLimited, appErr(t, err).Type())
+	requireKind(t, kindRateLimited, appErr(t, err))
 	require.Equal(t, int32(1), hits.Load(), "the second request must be held back by the cache")
 }
 
 // A 200 the caller remaps to 503 is retried as a real 503 is, with the retry policy's backoff.
-func TestApplyStatus_RemappedTransient(t *testing.T) {
+func TestApplyStatus_RemappedRetryable(t *testing.T) {
 	srv, _ := countingServer(t, 200, "try again later")
 	a := newWithWindow(testWindow)
 	req := httpapi.RequestInput{URL: srv.URL}
 
 	ae := appErr(t, runRemapped(t, a, req, http.StatusServiceUnavailable))
-	require.Equal(t, ErrorTypeTransient, ae.Type())
+	requireKind(t, kindRetry, ae)
 	require.False(t, ae.NonRetryable())
 	require.Zero(t, ae.NextRetryDelay())
 }
 
-// A 200 the caller remaps to a 4xx fails with a non-retryable ClientError.
-func TestApplyStatus_RemappedClientError(t *testing.T) {
+// A 200 the caller remaps to a 4xx fails with a non-retryable error.
+func TestApplyStatus_RemappedNonRetryable(t *testing.T) {
 	srv, _ := countingServer(t, 200, "no such item")
 	err := runRemapped(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL}, http.StatusNotFound)
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeClientError, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 }
 
@@ -644,7 +665,7 @@ func TestRequest_AuthorizationFromEnvVar(t *testing.T) {
 		})
 		require.Equal(t, want, <-got)
 		ae := appErr(t, err)
-		require.Equal(t, ErrorTypeClientError, ae.Type())
+		requireKind(t, kindFinal, ae)
 		require.NotContains(t, ae.Error(), "s3cr3t")
 	}
 }
@@ -666,7 +687,7 @@ func TestRequest_APIKeyAsQueryParam(t *testing.T) {
 	})
 	require.Equal(t, "s3cr3t", <-got)
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeClientError, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.NotContains(t, ae.Error(), "s3cr3t")
 }
 
@@ -683,7 +704,7 @@ func TestRequest_NetworkErrorHidesAPIKey(t *testing.T) {
 		APIKeyParam:  new("key"),
 	})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeTransient, ae.Type())
+	requireKind(t, kindRetry, ae)
 	require.Contains(t, ae.Error(), "connection refused")
 	require.NotContains(t, ae.Error(), "s3cr3t")
 }
@@ -704,7 +725,7 @@ func TestRequest_RedirectErrorHidesAPIKey(t *testing.T) {
 		APIKeyParam:  new("key"),
 	})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeTransient, ae.Type())
+	requireKind(t, kindRetry, ae)
 	require.Contains(t, ae.Error(), "failed to parse Location header")
 	require.Contains(t, ae.Error(), "[REDACTED]")
 	require.NotContains(t, ae.Error(), "s3cr3t")
@@ -722,7 +743,7 @@ func trustTLS(t *testing.T, srv *httptest.Server) {
 }
 
 // A redirect from https to http isn't followed, so nothing goes to the http server, credentials
-// included. The redirect itself fails as a ClientError with its response.
+// included. The redirect itself fails, not retried, with its response.
 func TestRequest_NoRedirectFromHTTPSToHTTP(t *testing.T) {
 	t.Setenv(testSecretVar, "Bearer s3cr3t")
 	plain, hits := countingServer(t, 200, "")
@@ -737,7 +758,7 @@ func TestRequest_NoRedirectFromHTTPSToHTTP(t *testing.T) {
 		Headers: &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{"Authorization": testSecretVar}},
 	})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeClientError, ae.Type())
+	requireKind(t, kindFinal, ae)
 	var out httpapi.RequestOutput
 	require.NoError(t, ae.Details(&out))
 	require.Equal(t, int64(http.StatusFound), out.StatusCode)
@@ -828,7 +849,7 @@ func TestRequest_RedirectLimit(t *testing.T) {
 }
 
 // A body of up to maxResponseBytes is returned; a longer one fails with a non-retryable
-// ClientError instead of being read into memory.
+// error, with the status but not the body, instead of being read into memory.
 func TestRequest_ResponseSizeLimit(t *testing.T) {
 	for _, tc := range []struct {
 		size    int
@@ -842,7 +863,7 @@ func TestRequest_ResponseSizeLimit(t *testing.T) {
 			continue
 		}
 		ae := appErr(t, err)
-		require.Equal(t, ErrorTypeClientError, ae.Type(), "size %d", tc.size)
+		requireKind(t, kindFinal, ae)
 		require.True(t, ae.NonRetryable())
 		require.Equal(t, fmt.Sprintf("%s returned status 200, but its body is over the Outbound Connector's 2 MiB limit, so the response isn't returned", srv.URL), ae.Message())
 	}
@@ -900,7 +921,7 @@ func TestRequest_APIKeyEnvVarNeedsPrefix(t *testing.T) {
 
 	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new("TEMPORAL_API_KEY_FOR_TEST")})
 	ae := appErr(t, err)
-	require.Equal(t, ErrorTypeInvalidRequest, ae.Type())
+	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
 	require.Contains(t, ae.Error(), SecretEnvPrefix)
 	require.NotContains(t, ae.Error(), "s3cr3t")

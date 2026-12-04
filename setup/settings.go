@@ -120,7 +120,7 @@ var allowRedirectsSetting = settings.Define(settings.Variable{
 	Default: "false",
 	Help: "`true` to follow redirects, up to 10, except from https to http and to a host not in `" +
 		httpconnector.AllowedDomainsEnvVar + "`; headers filled from a secret are dropped once a redirect leaves the original " +
-		"host. `false` follows none, even on the same host: the 3xx fails as a `ClientError` with its response. " +
+		"host. `false` follows none, even on the same host: the 3xx fails, not retried, with its response. " +
 		"Takes any value Go's `strconv.ParseBool` does.",
 	Docs: "See [Usage — redirects](usage.md#redirects).",
 }, func(v string) (bool, error) {
@@ -131,7 +131,7 @@ var attemptTimeoutSetting = settings.Define(settings.Variable{
 	Name:    httpconnector.AttemptTimeoutEnvVar,
 	Default: "60",
 	Help: "How long one attempt may take, in whole seconds, at least 10. Each HTTP request times out 5 seconds " +
-		"sooner, so it fails with the Outbound Connector's own `Transient` error before the attempt times out. A caller's " +
+		"sooner, so it fails with the Outbound Connector's own retryable error before the attempt times out. A caller's " +
 		"Nexus operation needs at least this plus 10 seconds.",
 }, parseAttemptTimeout)
 
@@ -139,7 +139,7 @@ var rateLimitSetting = settings.Define(settings.Variable{
 	Name:    httpconnector.RateLimitMinutesEnvVar,
 	Default: "5",
 	Help: "How long a rate-limit key (the URL plus who is calling) is held back after a 429 response, in whole " +
-		"minutes, at least 1. Until then, requests with that key fail as `RateLimited` without being sent. A " +
+		"minutes, at least 1. Until then, requests with that key fail without being sent, and retry when it ends. A " +
 		"`Retry-After` header on the 429 that asks for less time is used instead.",
 }, settings.Minutes(httpconnector.RateLimitMinutesEnvVar, defaultRateLimitWindow))
 

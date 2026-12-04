@@ -147,9 +147,9 @@ const maxResponseBytes = 2 << 20
 const maxRedirects = 10
 
 // ActivityOptions are the options for starting Request as a standalone activity with the
-// given ID. Transient errors and attempt timeouts retry with the policy's backoff; RateLimited
+// given ID. Retryable errors and attempt timeouts retry with the policy's backoff; rate-limited
 // errors after the rest of the rate-limit window, or a 429's shorter Retry-After, which they set
-// themselves (see rateLimitedError).
+// themselves with NextRetryDelay (see rateLimitedError).
 // scheduleToClose, from ScheduleToClose, bounds the whole call, including every retry and
 // rate-limit wait.
 func (a *HTTPActivities) ActivityOptions(id string, scheduleToClose time.Duration) client.StartActivityOptions {
@@ -165,24 +165,24 @@ func (a *HTTPActivities) ActivityOptions(id string, scheduleToClose time.Duratio
 	}
 }
 
-// categorizeError maps a non-2xx status code to an error type: Transient if sending the same
-// request again could get a different answer, ClientError if it can't.
-func categorizeError(status int) string {
+// categorizeError maps a non-2xx status code to how it is retried: kindRateLimited for 429,
+// kindRetry if sending the same request again could get a different answer, kindFinal if it can't.
+func categorizeError(status int) failureKind {
 	switch status {
 	case http.StatusTooManyRequests:
-		return ErrorTypeRateLimited
+		return kindRateLimited
 	case http.StatusRequestTimeout, http.StatusConflict,
 		420, // Enhance Your Calm: a rate limit some servers send instead of 429
 		http.StatusMisdirectedRequest, http.StatusLocked, http.StatusFailedDependency, http.StatusTooEarly:
-		return ErrorTypeTransient
+		return kindRetry
 	case http.StatusNotImplemented, http.StatusHTTPVersionNotSupported, http.StatusNetworkAuthenticationRequired:
-		return ErrorTypeClientError
+		return kindFinal
 	}
 	if status >= 500 && status < 600 {
-		return ErrorTypeTransient
+		return kindRetry
 	}
 	// Every other 4xx, a 3xx the client didn't follow, and any other status.
-	return ErrorTypeClientError
+	return kindFinal
 }
 
 // Request is the activity behind the request operation: Send, once per activity
@@ -192,17 +192,18 @@ func (a *HTTPActivities) Request(ctx context.Context, req httpapi.RequestInput) 
 }
 
 // Send makes one HTTP attempt. It needs no Temporal context: an activity (Request) or a library
-// caller can run it. Its errors are ApplicationErrors whose types and NextRetryDelay say how to
-// retry; an activity returns them as they are.
+// caller can run it. Its errors are ApplicationErrors with an empty Type, whose NonRetryable and
+// NextRetryDelay say how to retry, and whose one detail is a RequestOutput (see errors.go); an
+// activity returns them as they are.
 //
 //   - A request that can't be made, whose host isn't an allowed domain, or that names a secret
-//     its host may not be sent, fails with InvalidRequest, without being sent.
-//   - If another call for the same rate-limit key got a 429 within the last window, it fails with
-//     RateLimited without being sent, and the next attempt waits for the rest of the window.
+//     its host may not be sent, fails non-retryably (InvalidRequestError), without being sent.
+//   - If another call for the same rate-limit key got a 429 within the last window, it fails
+//     without being sent, and the next attempt waits for the rest of the window (NextRetryDelay).
 //   - Otherwise it is sent, and the response's status decides the result (see ApplyStatus). 2xx
-//     returns the response and clears the key. 429 marks the key and fails with RateLimited. Other
-//     statuses fail with ClientError or Transient (see categorizeError), with the response in the
-//     error's details.
+//     returns the response and clears the key. 429 marks the key and fails with NextRetryDelay.
+//     Other statuses fail retryably or not (see categorizeError), with the response as the
+//     error's detail.
 func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (httpapi.RequestOutput, error) {
 	logger := loggerFor(ctx)
 
@@ -220,7 +221,7 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 	key := RateLimitKey(req)
 	if wait := a.lim.remaining(key, time.Now()); wait > 0 {
 		logger.Warn("Rate limited by an earlier 429, not sending", "key", key, "retryIn", wait.String())
-		return httpapi.RequestOutput{}, rateLimitedError(fmt.Sprintf("rate limited (cached) for %s", key), wait, nil)
+		return httpapi.RequestOutput{}, rateLimitedError(fmt.Sprintf("rate limited (cached) for %s", key), wait, httpapi.RequestOutput{})
 	}
 
 	secrets := secrets(a.env, req)
@@ -232,66 +233,59 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err
 		}
-		// A redirect away from the allowed domains won't be allowed on the next attempt either. The
-		// client returns the redirect itself, with its body closed, and the caller gets its status
-		// and headers, so they can see the Location it pointed to.
+		// What is known without a usable response: how long it took and, when the client stopped at
+		// a redirect (which it returns with its body closed), the redirect's status and headers, so
+		// the caller can see the Location it pointed to.
+		out := httpapi.RequestOutput{DurationMillis: time.Since(start).Milliseconds()}
+		if resp != nil {
+			out.StatusCode = int64(resp.StatusCode)
+			out.Status = resp.Status
+			out.Headers = httpapi.RequestOutputHeaders{AdditionalProperties: resp.Header}
+			redactResponse(&out, secrets)
+		}
+		// A redirect away from the allowed domains won't be allowed on the next attempt either.
 		var notAllowed *redirectNotAllowedError
 		if errors.As(err, &notAllowed) {
-			var details []any
-			if resp != nil {
-				out := httpapi.RequestOutput{
-					StatusCode:     int64(resp.StatusCode),
-					Status:         resp.Status,
-					Headers:        httpapi.RequestOutputHeaders{AdditionalProperties: resp.Header},
-					DurationMillis: time.Since(start).Milliseconds(),
-				}
-				redactResponse(&out, secrets)
-				details = append(details, out)
-			}
-			return httpapi.RequestOutput{}, temporal.NewApplicationErrorWithOptions(
-				redact(fmt.Sprintf("%s %v", req.URL, err), secrets), ErrorTypeClientError,
-				temporal.ApplicationErrorOptions{NonRetryable: true, Details: details})
+			return httpapi.RequestOutput{}, finalError(redact(fmt.Sprintf("%s %v", req.URL, err), secrets), out)
 		}
 		if timedOut(err, start, a.requestTimeout()) {
 			msg := fmt.Sprintf("calling %s: no response within %s", req.URL, a.requestTimeout())
-			return httpapi.RequestOutput{}, transientError(msg, nil)
+			return httpapi.RequestOutput{}, retryableError(msg, out)
 		}
 		// The rest can still hold a secret the server echoed, such as in a redirect's Location.
 		msg := redact(fmt.Sprintf("calling %s: %v", req.URL, err), secrets)
 		// A certificate that doesn't verify won't on the next attempt either.
 		var certErr *tls.CertificateVerificationError
 		if errors.As(err, &certErr) {
-			return httpapi.RequestOutput{}, temporal.NewApplicationErrorWithOptions(msg, ErrorTypeClientError,
-				temporal.ApplicationErrorOptions{NonRetryable: true})
+			return httpapi.RequestOutput{}, finalError(msg, out)
 		}
-		return httpapi.RequestOutput{}, transientError(msg, nil)
+		return httpapi.RequestOutput{}, retryableError(msg, out)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	elapsed := time.Since(start).Milliseconds()
-	if err != nil {
-		if timedOut(err, start, a.requestTimeout()) {
-			msg := fmt.Sprintf("reading the response from %s: not finished within %s", req.URL, a.requestTimeout())
-			return httpapi.RequestOutput{}, transientError(msg, nil)
-		}
-		msg := redact(fmt.Sprintf("reading the response from %s: %v", req.URL, err), secrets)
-		return httpapi.RequestOutput{}, transientError(msg, nil)
-	}
-	if len(body) > maxResponseBytes {
-		msg := fmt.Sprintf("%s returned status %d, but its body is over the Outbound Connector's %d MiB limit, so the response isn't returned",
-			req.URL, resp.StatusCode, maxResponseBytes>>20)
-		return httpapi.RequestOutput{}, temporal.NewApplicationErrorWithOptions(msg, ErrorTypeClientError,
-			temporal.ApplicationErrorOptions{NonRetryable: true})
-	}
-
+	// The response without its body, for an error that can't return the body.
 	out := httpapi.RequestOutput{
 		StatusCode:     int64(resp.StatusCode),
 		Status:         resp.Status,
 		Headers:        httpapi.RequestOutputHeaders{AdditionalProperties: resp.Header},
-		Body:           string(body),
-		DurationMillis: elapsed,
+		DurationMillis: time.Since(start).Milliseconds(),
 	}
 	redactResponse(&out, secrets)
+	if err != nil {
+		if timedOut(err, start, a.requestTimeout()) {
+			msg := fmt.Sprintf("reading the response from %s: not finished within %s", req.URL, a.requestTimeout())
+			return httpapi.RequestOutput{}, retryableError(msg, out)
+		}
+		msg := redact(fmt.Sprintf("reading the response from %s: %v", req.URL, err), secrets)
+		return httpapi.RequestOutput{}, retryableError(msg, out)
+	}
+	if len(body) > maxResponseBytes {
+		msg := fmt.Sprintf("%s returned status %d, but its body is over the Outbound Connector's %d MiB limit, so the response isn't returned",
+			req.URL, resp.StatusCode, maxResponseBytes>>20)
+		return httpapi.RequestOutput{}, finalError(msg, out)
+	}
+
+	out.Body = redact(string(body), secrets)
 	if err := a.ApplyStatus(ctx, req, resp.StatusCode, out); err != nil {
 		return httpapi.RequestOutput{}, err
 	}
@@ -309,13 +303,14 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 //	}
 //
 // For a 2xx it clears req's rate-limit key and returns nil. Otherwise it returns the error the
-// activity must return, with out in its details, by the status's type (see categorizeError):
+// activity must return, with an empty Type and out as its one detail, by how the status is retried
+// (see categorizeError):
 //
-//   - RateLimited (429): marks req's rate-limit key, so every call on this worker with the same
-//     key waits out the window without being sent, and the next attempt waits the window too. A
+//   - 429: marks req's rate-limit key, so every call on this worker with the same key waits out
+//     the window without being sent, and the next attempt waits the window too (NextRetryDelay). A
 //     Retry-After header in out shorter than the window is the wait instead (see retryAfter).
-//   - Transient: the next attempt waits the retry policy's backoff.
-//   - ClientError: not retried.
+//   - Retryable: the next attempt waits the retry policy's backoff.
+//   - Final: NonRetryable, not retried.
 //
 // ctx is the caller's context: an activity's, a Nexus handler's, or any other. out should be Send's
 // response, which is already redacted; ApplyStatus doesn't redact it again.
@@ -330,22 +325,19 @@ func (a *HTTPActivities) ApplyStatus(ctx context.Context, req httpapi.RequestInp
 	if int64(status) != out.StatusCode {
 		msg = fmt.Sprintf("%s returned status %d, treated as %d", req.URL, out.StatusCode, status)
 	}
-	errType := categorizeError(status)
-	if errType == ErrorTypeRateLimited {
+	switch categorizeError(status) {
+	case kindRateLimited:
 		// Every call on this worker with the same key now waits as long as this one.
 		now := time.Now()
 		wait := retryAfter(out, now, a.lim.ttl)
 		a.lim.mark(key, now, wait)
 		loggerFor(ctx).Warn("Rate limited", "status", status, "key", key, "retryIn", wait.String())
 		return rateLimitedError(msg, wait, out)
+	case kindRetry:
+		return retryableError(msg, out)
+	default:
+		return finalError(msg, out)
 	}
-	if errType == ErrorTypeTransient {
-		return transientError(msg, out)
-	}
-	return temporal.NewApplicationErrorWithOptions(msg, errType, temporal.ApplicationErrorOptions{
-		Details:      []any{out},
-		NonRetryable: true,
-	})
 }
 
 // timedOut reports whether err is the request, started at start, running out its timeout. Other

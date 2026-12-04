@@ -101,14 +101,14 @@ func sendTest(a *httpconnector.HTTPActivities, req httpapi.RequestInput) (httpap
 	return out, err
 }
 
-// describeError is the Outbound Connector's error type and message, with the response's status if it has
+// describeError is the Outbound Connector's error message, with the response's status if it has
 // one.
 func describeError(err error) string {
 	var ae *temporal.ApplicationError
 	if !errors.As(err, &ae) {
 		return err.Error()
 	}
-	msg := ae.Type() + ": " + ae.Message()
+	msg := ae.Message()
 	var out httpapi.RequestOutput
 	if ae.HasDetails() && ae.Details(&out) == nil && out.Status != "" {
 		msg += " (" + out.Status + "; " + summary(out) + ")"

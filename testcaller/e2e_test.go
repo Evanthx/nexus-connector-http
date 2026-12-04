@@ -141,8 +141,12 @@ func TestEndToEnd(t *testing.T) {
 		_, err := callWithTimeout(t, httpapi.RequestInput{URL: srv.URL}, timeout)
 		var appErr *temporal.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, httpconnector.ErrorTypeTransient, appErr.Type())
+		require.Empty(t, appErr.Type())
+		require.False(t, appErr.NonRetryable())
 		require.Contains(t, appErr.Message(), "returned status 503")
+		var out httpapi.RequestOutput
+		require.NoError(t, appErr.Details(&out))
+		require.Equal(t, int64(503), out.StatusCode)
 		require.Less(t, time.Since(start), timeout)
 		require.Equal(t, int32(2), hits.Load())
 	})
@@ -161,7 +165,8 @@ func TestEndToEnd(t *testing.T) {
 		require.ErrorAs(t, err, &opErr)
 		var appErr *temporal.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, httpconnector.ErrorTypeClientError, appErr.Type())
+		require.Empty(t, appErr.Type())
+		require.True(t, appErr.NonRetryable())
 		var resp httpapi.RequestOutput
 		require.NoError(t, appErr.Details(&resp))
 		require.Equal(t, int64(404), resp.StatusCode)
@@ -177,7 +182,7 @@ func TestEndToEnd(t *testing.T) {
 		require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
 		var appErr *temporal.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, httpconnector.ErrorTypeInvalidRequest, appErr.Type())
+		requireRejected(t, appErr)
 		require.Contains(t, appErr.Message(), "which leaves no time for an attempt: it needs at least one attempt (10s) plus 10s")
 		require.Contains(t, appErr.Message(), "(one attempt's time is "+httpconnector.AttemptTimeoutEnvVar+")")
 	})
@@ -189,7 +194,7 @@ func TestEndToEnd(t *testing.T) {
 		require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
 		var appErr *temporal.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, httpconnector.ErrorTypeInvalidRequest, appErr.Type())
+		requireRejected(t, appErr)
 		require.Contains(t, appErr.Message(), "scheme must be http or https")
 	})
 
@@ -216,7 +221,7 @@ func TestEndToEnd(t *testing.T) {
 		require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
 		var appErr *temporal.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, httpconnector.ErrorTypeInvalidRequest, appErr.Type())
+		requireRejected(t, appErr)
 		require.Contains(t, appErr.Message(), httpconnector.SecretEnvPrefix+`ELSEWHERE may not be sent to "127.0.0.1"`)
 		require.NotContains(t, appErr.Message(), "elsewh3re")
 		require.Zero(t, hits.Load(), "nothing sent")
@@ -229,9 +234,23 @@ func TestEndToEnd(t *testing.T) {
 		require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
 		var appErr *temporal.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, httpconnector.ErrorTypeInvalidRequest, appErr.Type())
+		requireRejected(t, appErr)
 		require.Contains(t, appErr.Message(), `domain "example.com" is not on the Outbound Connector's list of allowed domains`)
 	})
+}
+
+// requireRejected asserts that appErr, the cause of a BAD_REQUEST handler error, is a
+// non-retryable ApplicationError with an empty Type and an empty RequestOutput (StatusCode 0) as
+// its detail.
+func requireRejected(t *testing.T, appErr *temporal.ApplicationError) {
+	t.Helper()
+	require.Empty(t, appErr.Type())
+	require.True(t, appErr.NonRetryable())
+	var out httpapi.RequestOutput
+	require.NoError(t, appErr.Details(&out))
+	require.Zero(t, out.StatusCode, "no response")
+	require.Empty(t, out.Status)
+	require.Empty(t, out.Body)
 }
 
 // startDevServer starts a dev server with the temporal CLI, with the Outbound Connector's namespace

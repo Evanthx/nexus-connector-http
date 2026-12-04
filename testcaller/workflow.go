@@ -21,8 +21,9 @@ const (
 // CallerWorkflow sends req through the Outbound Connector and returns the response. timeout is the Nexus
 // operation's timeout: the Outbound Connector keeps retrying until shortly before it, then fails with its
 // last error. Zero means no timeout, so the Outbound Connector's maximum applies (25 hours by default). A
-// failed call is a NexusOperationError; errors.As finds the ApplicationError inside it, whose Type
-// is one of the httpconnector.ErrorType* values.
+// failed call is a NexusOperationError; errors.As finds the ApplicationError inside it, which has an
+// empty Type: NonRetryable tells a final failure from one retried until the timeout, and its one
+// detail is the RequestOutput (StatusCode 0 when no response was received).
 func CallerWorkflow(ctx workflow.Context, req httpapi.RequestInput, timeout time.Duration) (httpapi.RequestOutput, error) {
 	logger := workflow.GetLogger(ctx)
 	c := workflow.NewNexusClient(EndpointName, httpapi.HTTPService.ServiceName)
