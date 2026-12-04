@@ -37,10 +37,10 @@ func (r *recorder) count() int {
 	return len(r.attempts)
 }
 
-func op(messages int) Operation { return Operation{ID: "op", Messages: messages} }
+func op() Operation { return Operation{ID: "op"} }
 
 // Only a refusal for size counts as too large; other refusals concern the setup, so they are
-// retried rather than sending every batch to the dead-letter destination.
+// retried rather than sending every message to the dead-letter destination.
 func TestRefusedAsTooLarge(t *testing.T) {
 	require.True(t, refusedAsTooLarge(serviceerror.NewInvalidArgument("input exceeds size limit")))
 	require.False(t, refusedAsTooLarge(serviceerror.NewInvalidArgument("schedule-to-close timeout exceeds the namespace maximum")))
@@ -64,14 +64,14 @@ func TestRetrying_RetriesUntilSent(t *testing.T) {
 		}
 		return nil
 	}}
-	require.NoError(t, NewRetrying(next, fastRetry, slog.Default()).Send(context.Background(), op(1)))
+	require.NoError(t, NewRetrying(next, fastRetry, slog.Default()).Send(context.Background(), op()))
 	require.Equal(t, 3, next.count())
 }
 
 // Too large is final: retrying the same input can't help.
 func TestRetrying_TooLargeIsNotRetried(t *testing.T) {
 	next := &recorder{fail: func(int) error { return fmt.Errorf("%w: input exceeds size limit", ErrTooLarge) }}
-	err := NewRetrying(next, fastRetry, slog.Default()).Send(context.Background(), op(1))
+	err := NewRetrying(next, fastRetry, slog.Default()).Send(context.Background(), op())
 	require.ErrorIs(t, err, ErrTooLarge)
 	require.Equal(t, 1, next.count())
 }
@@ -80,65 +80,6 @@ func TestRetrying_StopsWhenContextEnds(t *testing.T) {
 	next := &recorder{fail: func(int) error { return errors.New("unavailable") }}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err := NewRetrying(next, fastRetry, slog.Default()).Send(ctx, op(1))
+	err := NewRetrying(next, fastRetry, slog.Default()).Send(ctx, op())
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-}
-
-func TestNewRateLimited_RefusesABurstThatCanNeverFit(t *testing.T) {
-	for _, tc := range []struct{ perMinute, burst int }{{0, 1}, {10, 0}, {10, 11}} {
-		_, err := NewRateLimited(&recorder{}, tc.perMinute, tc.burst)
-		require.Error(t, err, "perMinute %d, burst %d", tc.perMinute, tc.burst)
-	}
-}
-
-// A burst goes at once; after it, operations wait for their messages to fit in the rate.
-func TestRateLimited_SpreadsMessagesEvenly(t *testing.T) {
-	next := &recorder{}
-	limited, err := NewRateLimited(next, 600, 5) // 10 a second
-	require.NoError(t, err)
-	start := time.Now()
-	require.NoError(t, limited.Send(context.Background(), op(5)))
-	require.Less(t, time.Since(start), 100*time.Millisecond, "the first burst must not wait")
-	require.NoError(t, limited.Send(context.Background(), op(5)))
-	waited := time.Since(start)
-	require.GreaterOrEqual(t, waited, 450*time.Millisecond, "5 more messages at 10 a second take 500ms")
-	require.Less(t, waited, 2*time.Second)
-	require.Equal(t, 2, next.count())
-}
-
-func TestRateLimited_RefusesAnOperationLargerThanTheBurst(t *testing.T) {
-	next := &recorder{}
-	limited, err := NewRateLimited(next, 600, 5)
-	require.NoError(t, err)
-	require.Error(t, limited.Send(context.Background(), op(6)))
-	require.Zero(t, next.count())
-}
-
-// A wait ends when ctx ends, without sending, and the messages it waited for aren't counted.
-func TestRateLimited_WaitEndsWithContext(t *testing.T) {
-	next := &recorder{}
-	limited, err := NewRateLimited(next, 60, 5) // 1 a second
-	require.NoError(t, err)
-	require.NoError(t, limited.Send(context.Background(), op(5)))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	require.ErrorIs(t, limited.Send(ctx, op(5)), context.DeadlineExceeded)
-	require.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond, "it must wait for ctx, not give up at once")
-	require.Equal(t, 1, next.count())
-
-	// The cancelled wait returned its reservation: one message is due a second after the burst,
-	// not five seconds later.
-	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	require.NoError(t, limited.Send(ctx, op(1)))
-}
-
-// A failed operation stops the retries at once: it was delivered, and is never started again.
-func TestRetrying_FailedIsNotRetried(t *testing.T) {
-	next := &recorder{fail: func(int) error { return fmt.Errorf("%w: bad", ErrFailed) }}
-	err := NewRetrying(next, fastRetry, slog.Default()).Send(context.Background(), op(1))
-	require.ErrorIs(t, err, ErrFailed)
-	require.Equal(t, 1, next.count())
 }

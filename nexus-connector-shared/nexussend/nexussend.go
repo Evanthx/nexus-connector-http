@@ -1,14 +1,14 @@
-// Package nexussend sends an Inbound Connector's batches to a Nexus endpoint, one standalone Nexus
-// operation per batch. It knows nothing about the system the messages come from, so every
-// Inbound Connector can use it: the connector reads, batches and names each operation, and sends
+// Package nexussend sends an Inbound Connector's messages to a Nexus endpoint, one standalone Nexus
+// operation per message. It knows nothing about the system the messages come from, so every
+// Inbound Connector can use it: the connector reads each message, names its operation, and sends
 // it through a Sender.
 //
 // A Sender is built in layers, each a Sender wrapping the next:
 //
-//	sender := nexussend.NewRateLimited(nexussend.NewRetrying(nexus, backoff, logger), perMinute, burst)
+//	sender := nexussend.NewRetrying(nexus, backoff, logger)
 //
-// Nexus starts the operation. Retrying retries it until it starts, so a retry never counts
-// against the rate limit again. RateLimited waits until the batch's messages fit in the rate.
+// Nexus starts the operation. Retrying retries it until it starts. A new layer for shared sending
+// behaviour (metrics, logging) is another Sender wrapping these.
 package nexussend
 
 import (
@@ -23,27 +23,20 @@ type Sender interface {
 	Send(ctx context.Context, op Operation) error
 }
 
-// Operation is one batch to send.
+// Operation is one message to send.
 type Operation struct {
 	// ID is the operation ID. Sending the same ID again never starts the operation again, even if
-	// it failed, so a batch delivered again after a crash isn't processed twice.
+	// it failed, so a message delivered again after a crash isn't processed twice.
 	ID string
-	// Input is the operation's input, such as the batch's messages.
+	// Input is the operation's input: the message.
 	Input any
-	// Messages is how many messages Input holds. The rate limit counts these.
-	Messages int
 	// Summary is shown with the operation in the Temporal UI and CLI, such as where the messages
 	// came from.
 	Summary string
 }
 
-// ErrFailed means the operation completed unsuccessfully. It was delivered, so it is never started
-// again: it is handled in Temporal, and the batch is committed. Only a Nexus that waits returns it.
-var ErrFailed = errors.New("the operation failed")
-
 // ErrTooLarge means the server refused the operation's input as larger than it allows. No retry
-// can deliver it: split the batch, or send a single message that is too large to the dead-letter
-// destination.
+// can deliver it: send the message to the dead-letter destination.
 var ErrTooLarge = errors.New("the server refused the operation's input as too large")
 
 // SenderFunc is a function used as a Sender.
