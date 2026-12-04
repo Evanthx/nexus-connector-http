@@ -126,12 +126,12 @@ own task queue, or the same configuration if they are meant to share work.
    | `NEXUS_TASK_QUEUE` | **Required**, no default. The task queue the Outbound Connector polls and its endpoint targets. Unset makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_MODE` | Optional. `activity` (default) or `sync`, any case; see What this is. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_SECRET_*` | API keys callers can name in `apiKeyEnvVar`, or as any header's whole value. |
-   | `HTTP_CONNECTOR_SECRET_*_DOMAINS` | **Required for each secret.** Where it may be sent: a list like `HTTP_CONNECTOR_ALLOWED_DOMAINS` (domains with their subdomains, exact IPv4 addresses, or `DISABLE ALLOWLIST` for any allowed host). A secret without one, or one whose secret is unset or empty, makes the Outbound Connector exit at startup. A `_DOMAINS` variable is never a secret. |
+   | `HTTP_CONNECTOR_SECRET_*_DOMAINS` | **Required for each secret.** Where it may be sent: a list like `HTTP_CONNECTOR_ALLOWED_DOMAINS` (domains with their subdomains, exact IPv4 addresses, `!` exclusions, or `DISABLE ALLOWLIST` for any allowed host). A secret without one, or one whose secret is unset or empty, makes the Outbound Connector exit at startup. A `_DOMAINS` variable is never a secret. |
    | `HTTP_CONNECTOR_RATE_LIMIT_MINUTES` | Optional. Whole minutes ≥ 1, default 5. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_ATTEMPT_TIMEOUT_SECONDS` | Optional. Whole seconds ≥ 10, default 60. One attempt's `StartToCloseTimeout`; each HTTP request times out 5s sooner. A caller's Nexus timeout must be at least this + 10s. In sync mode it only caps each request. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_MAX_DURATION_MINUTES` | Optional. Whole minutes ≥ 1, default 1500 (25h). The longest a call retries, when the caller's timeout is longer or unset. Not used in sync mode. Any other value makes the Outbound Connector exit at startup. |
    | `HTTP_CONNECTOR_ALLOW_REDIRECTS` | Optional. `true` or `false` (anything `strconv.ParseBool` takes), default `false`: no redirect is followed, even on the same host. Any other value makes the Outbound Connector exit at startup. |
-   | `HTTP_CONNECTOR_ALLOWED_DOMAINS` | **Required.** Comma-separated domains, e.g. `temporal.io, api.stripe.com`; spaces ignored. Each allows itself and its subdomains. `DISABLE ALLOWLIST` (`DisableAllowlist`, any case) as the whole value allows any host. Unset or empty, or an entry that isn't a bare domain of at least two labels (scheme, port, path, `*`, empty, a single label such as `com` or `localhost`, or a partial IPv4 address such as `10.0`), makes the Outbound Connector exit at startup. An IPv4 entry matches only that address. |
+   | `HTTP_CONNECTOR_ALLOWED_DOMAINS` | **Required.** Comma-separated domains, e.g. `temporal.io, api.stripe.com`; spaces ignored. Each allows itself and its subdomains; an entry starting with `!` (`Exclude`), such as `!internal.temporal.io`, excludes that host and its subdomains whatever the order, and must be a subdomain of a listed domain. `DISABLE ALLOWLIST` (`DisableAllowlist`, any case) as the whole value allows any host. Unset or empty, or an entry that isn't a bare domain of at least two labels (scheme, port, path, `*`, empty, a single label such as `com` or `localhost`, or a partial IPv4 address such as `10.0`), makes the Outbound Connector exit at startup. An IPv4 entry matches only that address. |
    | `TEMPORAL_*` | As above. `TEMPORAL_NAMESPACE` is required unless the profile file sets the namespace. Every one `envconfig` reads is in `settings.Temporal`'s section. |
    | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | Optional, read by Go itself (and lower case when upper is unset or empty), not the Outbound Connector's code. Requests use them; the gRPC connection to Temporal uses `HTTPS_PROXY` and `NO_PROXY`. |
 
@@ -407,7 +407,8 @@ request through the code.
     each secret's `_DOMAINS`; `CheckDomain`, a method because the list lives on `HTTPActivities`, called by the
     activity-mode operation and again by `Send` before sending. Matches the lower-cased host without port
     or trailing dot, exactly or as a subdomain at a dot boundary; an IP address, as entry or host,
-    only exactly.
+    only exactly. Exclusions stay in the slice with their `Exclude` (`!`) prefix; `hostIn` refuses a
+    host under any of them, whatever the order.
   - `timeout.go`: `MaxDurationEnvVar` (default 25h in `setup`, given to `New` as
     `Config.MaxDuration` into `HTTPActivities.maxTotal`, exported as `MaxDuration()`; there is
     always a maximum); `AttemptTimeoutEnvVar` with `DefaultAttemptTimeout`, `MinAttemptTimeout` and

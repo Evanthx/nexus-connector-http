@@ -3,12 +3,15 @@ package httpconnector
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
 // AllowedDomainsEnvVar names the environment variable on the Outbound Connector that limits which
 // hosts requests can go to: a comma-separated list of domains, such as
-// "temporal.io, api.stripe.com". A domain allows itself and its subdomains. It is required: unset
+// "temporal.io, api.stripe.com". A domain allows itself and its subdomains. An entry with a leading
+// Exclude, such as "!internal.temporal.io", excludes that host and its subdomains, whatever the
+// order of the entries. It is required: unset
 // or empty, the Outbound Connector doesn't start. Set to DisableAllowlist, any host is allowed. When redirects
 // are followed (AllowRedirectsEnvVar), every redirect is checked too: one to a host that isn't
 // allowed isn't followed.
@@ -18,29 +21,55 @@ const AllowedDomainsEnvVar = "HTTP_CONNECTOR_ALLOWED_DOMAINS"
 // Outbound Connector calls any host. It must be the whole value; case and surrounding spaces are ignored.
 const DisableAllowlist = "DISABLE ALLOWLIST"
 
+// Exclude starts an entry in a list of domains that excludes a host and its subdomains from the
+// ones the list's other entries allow, such as "!internal.example.com" with "example.com".
+const Exclude = "!"
+
 // ParseDomains reads v, the value of the variable name, as a list of domains: DisableAllowlist,
-// which gives nil, or comma-separated domains, lower case and without spaces. An entry that isn't
-// a bare domain (see domainProblem), or an empty entry, is an error, which quotes the entry only if
-// showEntries is set.
+// which gives nil, or comma-separated domains, lower case and without spaces. An entry starting
+// with Exclude keeps it, before the domain. An entry that isn't a bare domain (see domainProblem),
+// an empty entry, an exclusion that isn't a subdomain of a domain the list allows, or a list of
+// only exclusions is an error, which quotes the entry only if showEntries is set.
 func ParseDomains(name, v string, showEntries bool) ([]string, error) {
 	v = strings.TrimSpace(v)
 	if strings.EqualFold(v, DisableAllowlist) {
 		return nil, nil
 	}
-	var domains []string
-	for i, entry := range strings.Split(v, ",") {
-		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entry)), ".")
+	var domains, allowed []string
+	entryName := func(i int, entry string) string {
+		if showEntries {
+			return fmt.Sprintf("%q", strings.TrimSpace(entry))
+		}
+		return fmt.Sprintf("entry %d", i+1)
+	}
+	entries := strings.Split(v, ",")
+	for i, entry := range entries {
+		d, excluded := strings.CutPrefix(strings.TrimSpace(entry), Exclude)
+		d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
 		if problem := domainProblem(d); problem != "" {
-			bad := fmt.Sprintf("entry %d", i+1)
-			if showEntries {
-				bad = fmt.Sprintf("%q", strings.TrimSpace(entry))
-			} else if problem == problemCharacter {
+			if !showEntries && problem == problemCharacter {
 				problem += " (is a secret in this variable by mistake?)"
 			}
 			return nil, fmt.Errorf("%s must be a comma-separated list of domains, such as \"example.com, api.example.org\"; %s isn't a domain: %s",
-				name, bad, problem)
+				name, entryName(i, entry), problem)
+		}
+		if excluded {
+			d = Exclude + d
+		} else {
+			allowed = append(allowed, d)
 		}
 		domains = append(domains, d)
+	}
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("%s has only exclusions (entries starting with %s): list the domains to allow too, such as \"example.com, !internal.example.com\"",
+			name, Exclude)
+	}
+	for i, d := range domains {
+		ex, ok := strings.CutPrefix(d, Exclude)
+		if ok && !slices.ContainsFunc(allowed, func(a string) bool { return ex != a && isDomainOrSubdomain(ex, a) }) {
+			return nil, fmt.Errorf("%s: %s excludes a host no other entry allows; an exclusion must be a subdomain of a listed domain, such as \"!internal.example.com\" with \"example.com\"",
+				name, entryName(i, entries[i]))
+		}
 	}
 	return domains, nil
 }
@@ -87,7 +116,7 @@ func domainProblem(d string) string {
 }
 
 // CheckDomain reports an error if rawURL's host isn't allowed by AllowedDomainsEnvVar: it must be
-// one of the domains or a subdomain of one. With the allowlist disabled, every host is allowed. The
+// one of the domains or a subdomain of one, and not excluded. With the allowlist disabled, every host is allowed. The
 // request operation calls it before starting the activity, and Request before sending.
 func (a *HTTPActivities) CheckDomain(rawURL string) error {
 	if a.domains == nil {
@@ -105,23 +134,29 @@ func (a *HTTPActivities) CheckDomain(rawURL string) error {
 }
 
 // allowedHost reports whether host, from normalHost, is one of the allowed domains or a subdomain
-// of one. With the allowlist disabled (nil domains), every host is allowed.
+// of one, and not excluded. With the allowlist disabled (nil domains), every host is allowed.
 func (a *HTTPActivities) allowedHost(host string) bool {
 	return hostIn(host, a.domains)
 }
 
-// hostIn reports whether host, from normalHost, is one of domains or a subdomain of one. nil, from
+// hostIn reports whether host, from normalHost, is one of domains or a subdomain of one, and is
+// neither an excluded domain (an entry starting with Exclude) nor a subdomain of one. nil, from
 // DisableAllowlist, holds every host.
 func hostIn(host string, domains []string) bool {
 	if domains == nil {
 		return true
 	}
+	in := false
 	for _, d := range domains {
-		if isDomainOrSubdomain(host, d) {
-			return true
+		if ex, ok := strings.CutPrefix(d, Exclude); ok {
+			if isDomainOrSubdomain(host, ex) {
+				return false
+			}
+		} else if isDomainOrSubdomain(host, d) {
+			in = true
 		}
 	}
-	return false
+	return in
 }
 
 // isDomainOrSubdomain reports whether host is domain or a subdomain of it, at a dot boundary. Both

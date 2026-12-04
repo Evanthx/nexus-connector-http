@@ -126,3 +126,40 @@ func TestIsDomainOrSubdomain_IPAddressesMatchExactly(t *testing.T) {
 	require.False(t, isDomainOrSubdomain("192.168.0.5", "0.5"), "an IP address under a partial one")
 	require.True(t, isDomainOrSubdomain("api.example.com", "example.com"))
 }
+
+// An entry with a leading ! excludes that host and its subdomains from the domains the list
+// allows, whatever the order of the entries.
+func TestCheckDomain_Exclusions(t *testing.T) {
+	a := newWithWindow(testWindow)
+	for _, domains := range [][]string{
+		{"mydomain.foo", "!subdomain.mydomain.foo"},
+		{"!subdomain.mydomain.foo", "mydomain.foo"},
+	} {
+		a.domains = domains
+		for _, ok := range []string{
+			"https://mydomain.foo/",
+			"https://other.mydomain.foo/",
+			"https://xsubdomain.mydomain.foo/",
+			"https://subdomain.mydomain.foo.mydomain.foo/",
+		} {
+			require.NoError(t, a.CheckDomain(ok), "%v: %s", domains, ok)
+		}
+		for _, blocked := range []string{
+			"https://subdomain.mydomain.foo/",
+			"https://SubDomain.MyDomain.foo./x",
+			"https://deep.subdomain.mydomain.foo/",
+			"https://example.com/",
+		} {
+			require.ErrorContains(t, a.CheckDomain(blocked), "is not on the Outbound Connector's list of allowed domains", "%v: %s", domains, blocked)
+		}
+	}
+}
+
+// allowedHost, which checkRedirect uses for each redirect, applies exclusions too.
+func TestAllowedHost_Exclusions(t *testing.T) {
+	a := newWithWindow(testWindow)
+	a.domains = []string{"example.com", "!internal.example.com"}
+	require.False(t, a.allowedHost("internal.example.com"))
+	require.False(t, a.allowedHost("db.internal.example.com"))
+	require.True(t, a.allowedHost("api.example.com"))
+}

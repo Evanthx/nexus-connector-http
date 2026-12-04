@@ -111,7 +111,7 @@ Set these on the Outbound Connector (`cmd/outbound`). The [setup page](#setup-pa
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `HTTP_CONNECTOR_ALLOWED_DOMAINS` | yes | none | The hosts the Outbound Connector may call: a comma-separated list of domains, such as `temporal.io, api.stripe.com`; spaces are ignored. Each domain allows itself and its subdomains; an IPv4 address allows only itself. A redirect to a host not on the list isn't followed. `DISABLE ALLOWLIST` as the whole value allows any host, including ones on the Outbound Connector's own network. Unset or empty, or an entry with a scheme, port, path or `*`, a single label such as `com` or `localhost`, or a partial IPv4 address such as `10.0`, stops the Outbound Connector at startup. See [Usage — allowed domains](usage.md#allowed-domains). |
+| `HTTP_CONNECTOR_ALLOWED_DOMAINS` | yes | none | The hosts the Outbound Connector may call: a comma-separated list of domains, such as `temporal.io, api.stripe.com`; spaces are ignored. Each domain allows itself and its subdomains; an IPv4 address allows only itself. An entry starting with `!`, such as `!internal.temporal.io`, excludes that host and its subdomains; it must be a subdomain of a listed domain. A redirect to a host not on the list isn't followed. `DISABLE ALLOWLIST` as the whole value allows any host, including ones on the Outbound Connector's own network. Unset or empty, or an entry with a scheme, port, path or `*`, a single label such as `com` or `localhost`, or a partial IPv4 address such as `10.0`, stops the Outbound Connector at startup. See [Usage — allowed domains](usage.md#allowed-domains). |
 
 ### Secrets
 

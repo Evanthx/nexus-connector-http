@@ -254,4 +254,48 @@ func TestCheckSecretsAllowed(t *testing.T) {
 
 	a.domains = nil
 	require.NoError(t, a.CheckSecretsAllowed(), "the allowlist is disabled")
+
+	// A secret domain the allowlist excludes is never called; one the allowlist excludes only part
+	// of is, and a secret's own exclusion is never reported.
+	a.domains = []string{"example.com", "!internal.example.com"}
+	a.secretDomains = map[string][]string{
+		SecretEnvPrefix + "API":      {"example.com", "!billing.example.com"},
+		SecretEnvPrefix + "INTERNAL": {"db.internal.example.com"},
+		SecretEnvPrefix + "OTHER":    {"example.org", "!x.example.org"},
+	}
+	require.EqualError(t, a.CheckSecretsAllowed(),
+		`HTTP_CONNECTOR_SECRET_INTERNAL_DOMAINS lists "db.internal.example.com", which isn't within HTTP_CONNECTOR_ALLOWED_DOMAINS, so the Outbound Connector won't call it`+"\n"+
+			`HTTP_CONNECTOR_SECRET_OTHER_DOMAINS lists "example.org", which isn't within HTTP_CONNECTOR_ALLOWED_DOMAINS, so the Outbound Connector won't call it`)
+}
+
+// A secret's list can exclude hosts too: the secret isn't sent to them.
+func TestCheckSecretDomains_Exclusions(t *testing.T) {
+	a := newWithWindow(testWindow)
+	a.secretDomains[testSecretVar] = []string{"example.com", "!untrusted.example.com"}
+	require.NoError(t, a.CheckSecretDomains(httpapi.RequestInput{URL: "https://api.example.com/", APIKeyEnvVar: new(testSecretVar)}))
+	err := a.CheckSecretDomains(httpapi.RequestInput{URL: "https://x.untrusted.example.com/", APIKeyEnvVar: new(testSecretVar)})
+	require.ErrorContains(t, err, testSecretVar+` may not be sent to "x.untrusted.example.com"`)
+}
+
+// An exclusion is parsed like any entry, and must be a subdomain of a domain the list allows.
+func TestParseDomains_Exclusions(t *testing.T) {
+	d, err := ParseDomains(AllowedDomainsEnvVar, "MyDomain.foo, !SubDomain.mydomain.foo., ! other.mydomain.foo", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"mydomain.foo", "!subdomain.mydomain.foo", "!other.mydomain.foo"}, d)
+
+	for v, want := range map[string]string{
+		"!sub.example.com":                    "has only exclusions",
+		"example.com, !":                      "entry 2 isn't a domain: it is empty",
+		"example.com, !!sub.example.com":      "has a character other than",
+		"example.com, !https://x.example.com": "has a scheme",
+		"example.com, !example.com":           "entry 2 excludes a host no other entry allows",
+		"example.com, !sub.example.org":       "entry 2 excludes a host no other entry allows",
+		"10.0.0.5, !10.0.0.5":                 "entry 2 excludes a host no other entry allows",
+		"example.com, sub!.example.com":       "has a character other than",
+	} {
+		_, err := ParseDomains("HTTP_CONNECTOR_SECRET_X_DOMAINS", v, false)
+		require.ErrorContains(t, err, want, v)
+	}
+	_, err = ParseDomains(AllowedDomainsEnvVar, "example.com, !sub.example.org", true)
+	require.ErrorContains(t, err, `"!sub.example.org" excludes a host no other entry allows`)
 }

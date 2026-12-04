@@ -103,10 +103,16 @@ func TestAllowedDomains(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"temporal.io", "google.com", "stripe.com", "10.0.0.5"}, domains)
 
+	domains, err = allowedDomainsSetting.Get(settings.Map{allowedDomains: "mydomain.foo, !Subdomain.mydomain.foo"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"mydomain.foo", "!subdomain.mydomain.foo"}, domains)
+
 	for _, bad := range []string{
 		"temporal.io,", "a.com,,b.com", "https://temporal.io", "temporal.io:443", "temporal.io/docs",
 		"*.temporal.io", ".temporal.io", "temporal..io", "temporal io", "temporal.io," + httpconnector.DisableAllowlist,
 		"com", "temporal.io,io", "localhost", "*", "",
+		// An exclusion must be under a listed domain, and a list can't be only exclusions.
+		"!docs.temporal.io", "temporal.io, !temporal.io", "temporal.io, !example.com", "temporal.io, !",
 		// A last label of digits makes an IPv4 address, which must be complete and valid.
 		"0.5", "10.0", "168.0.5", "300.1.1.1", "1.2.3.4.5", "example.123",
 	} {

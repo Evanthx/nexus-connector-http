@@ -104,8 +104,8 @@ func (a *HTTPActivities) CheckSecretDomains(req httpapi.RequestInput) error {
 	return errors.Join(errs...)
 }
 
-// CheckSecretsAllowed reports each domain in a secret's SecretDomainsSuffix list that the allowed
-// domains (AllowedDomainsEnvVar) don't hold: the Outbound Connector never calls it, so the secret is never
+// CheckSecretsAllowed reports each domain in a secret's SecretDomainsSuffix list, other than its
+// exclusions, that the allowed domains (AllowedDomainsEnvVar) don't hold: the Outbound Connector never calls it, so the secret is never
 // sent there, which usually means one of the two lists is wrong. With the allowlist disabled, or a
 // secret's list DisableAllowlist, there is nothing to report. The Outbound Connector starts either way; the
 // setup page's Test reports it. The error names variables and domains, never a value.
@@ -116,7 +116,7 @@ func (a *HTTPActivities) CheckSecretsAllowed() error {
 	var errs []error
 	for _, name := range slices.Sorted(maps.Keys(a.secretDomains)) {
 		for _, d := range a.secretDomains[name] {
-			if !hostIn(d, a.domains) {
+			if !strings.HasPrefix(d, Exclude) && !hostIn(d, a.domains) {
 				errs = append(errs, fmt.Errorf("%s lists %q, which isn't within %s, so the Outbound Connector won't call it",
 					name+SecretDomainsSuffix, d, AllowedDomainsEnvVar))
 			}
