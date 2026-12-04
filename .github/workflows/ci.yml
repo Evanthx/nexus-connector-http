@@ -5,16 +5,28 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # "Publish release" runs these checks on the exact commit it is about to tag.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to check out instead of the triggering one
+        type: string
+        default: ""
 
 jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - name: Check version
+        run: .github/scripts/version.sh
 
       - name: Run go vet
         run: go vet ./...

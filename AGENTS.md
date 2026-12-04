@@ -15,6 +15,7 @@ setup/                      every environment variable (settings.go) and the Con
 configui/                   the setup page (make configui); gendocs/ writes docs/setup.md's tables
 generated/httpapi/          Go types generated from the contract — do not edit
 testcaller/                 test workflow, worker, starter, and end-to-end tests
+version/                    Version, the release version (see RELEASING.md)
 nexus-connector-shared/     code every Go connector shares (settings, Temporal client, encryption,
                             startup, report, deadline, the setup page, demo codec); the same in every
                             Go connector repo, synced, never edited here alone: see its README.md
@@ -28,6 +29,8 @@ docs/
   troubleshooting.md        common errors and fixes
   encryption.md             encrypting every payload with the user's codec (codec server or compiled
                             in), what is and isn't encrypted, the encrypted test workflow
+RELEASING.md                releasing a version: bump version/version.go, then the Prepare release
+                            and Publish release workflows
 ```
 
 ## What this is
@@ -303,7 +306,8 @@ make docs       # regenerate docs/setup.md's tables of environment variables fro
 make configui   # serve the setup page on http://localhost:8090
 make test       # go test -race; includes testcaller's end-to-end test, which needs the temporal CLI
 make lint       # golangci-lint
-make ci         # vet, workflowcheck, lint, test
+make version    # print version/version.go's Version, failing unless it is a valid release version
+make ci         # version, vet, workflowcheck, lint, test
 go test ./httpconnector -run TestRequest_429CachesKey -v   # single test
 go test -short ./...                                           # skip the end-to-end test
 ```
@@ -350,6 +354,9 @@ go test -short ./...                                           # skip the end-to
   logs. Any new place a response or error text reaches the caller goes through `redact` or
   `redactResponse`. Any new way for a request to name a secret must be added to
   `requestSecretVars`, so `CheckSecretDomains` checks it against the secret's `_DOMAINS` list.
+- **Releases are made by the release workflows, never by hand**: don't push a `v*` tag or
+  publish a draft release. To release, bump `Version` in `version/version.go` in a pull request,
+  then follow [RELEASING.md](RELEASING.md).
 - For a test that guards a fix, revert the fix and confirm the test fails before calling it done.
 - **`nexus-connector-shared/` is the same in every Go connector repo** (apart from the module path).
   Change it only for something every connector needs, then copy it to the other repos with the

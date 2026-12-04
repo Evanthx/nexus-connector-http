@@ -1,4 +1,4 @@
-.PHONY: generate clients build test lint fmt vet workflowcheck ci docs configui
+.PHONY: generate clients build test lint fmt vet workflowcheck ci docs configui version
 
 # nexgen is downloaded from its GitHub release into .build/ the first time it is needed.
 NEXGEN_VERSION := 0.2.9
@@ -51,4 +51,8 @@ workflowcheck:
 lint:
 	golangci-lint run --timeout=5m
 
-ci: vet workflowcheck lint test
+# Prints the release version from version/version.go, failing unless it is a valid one.
+version:
+	.github/scripts/version.sh
+
+ci: version vet workflowcheck lint test

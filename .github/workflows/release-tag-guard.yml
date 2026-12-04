@@ -1,0 +1,55 @@
+name: Release tag guard
+
+# Backstop for tags and releases created outside "Publish release". It cannot stop them from
+# being created, but it fails loudly so they can be undone. See RELEASING.md.
+#
+# Events caused by GITHUB_TOKEN do not start workflow runs, so "Publish release" never triggers
+# this workflow. Any run therefore means a person or a personal token pushed the tag or published
+# the release.
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Reject releases published outside the workflow
+        if: github.event_name == 'release' && github.actor != 'github-actions[bot]'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          echo "::error::Release $TAG was published by hand. Use the Publish release workflow (see RELEASING.md)."
+          exit 1
+
+      - name: Verify tag matches Version, main, and a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          version=$(.github/scripts/version.sh)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match Version $version. Delete the tag and use the release workflows (see RELEASING.md)."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $TAG is not on main. Delete the tag and use the release workflows (see RELEASING.md)."
+            exit 1
+          fi
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft || echo true)
+          if [ "$draft" != "false" ]; then
+            echo "::error::Tag $TAG has no published release. Delete the tag and use the release workflows (see RELEASING.md)."
+            exit 1
+          fi

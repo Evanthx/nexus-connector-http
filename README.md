@@ -186,6 +186,7 @@ process. Your own workers use the same codec. The HTTP API gets the request decr
 - [How it works](docs/how-it-works.md): architecture, the path of a request through the code,
   changing the contract, and APIs that don't follow the standard.
 - [Troubleshooting](docs/troubleshooting.md): common problems, their causes, and fixes.
+- [Releasing](RELEASING.md): how to release a new version.
 
 AI agents: see [AGENTS.md](AGENTS.md) for how to set up, run, call, and change this Outbound Connector.
 
