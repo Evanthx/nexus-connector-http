@@ -12,7 +12,7 @@ import (
 //
 //   - NonRetryable: the request can't be made, or the endpoint's answer won't change if it is sent
 //     again (most 4xx, 501, 505, 511, a 3xx that wasn't followed, a body over maxResponseBytes, a
-//     TLS certificate that doesn't verify). Not retried.
+//     2xx whose body isn't text, a TLS certificate that doesn't verify). Not retried.
 //   - Retryable, with NextRetryDelay: the endpoint returned 429, or another call for the same
 //     rate-limit key did within the rate-limit window (RateLimitMinutesEnvVar). Retried once the
 //     window is up, or after a 429's shorter Retry-After.
@@ -21,7 +21,8 @@ import (
 //
 // Each carries exactly one detail, an httpapi.RequestOutput: the response, redacted, when there is
 // one; otherwise a RequestOutput with StatusCode 0 and whatever is known (how long the request
-// took, and the status and headers when a response started but couldn't be used).
+// took, and the status and headers when a response started but couldn't be used, such as a body
+// over maxResponseBytes or one that isn't text).
 
 // failureKind is how a failed attempt is retried.
 type failureKind int

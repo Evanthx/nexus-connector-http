@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/nexus-connector-http/generated/httpapi"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 )
 
 func TestReadSecretDomains(t *testing.T) {
@@ -67,6 +68,34 @@ func TestReadSecretDomains_ReportsEveryProblem(t *testing.T) {
 	require.NotContains(t, err.Error(), "HTTP_CONNECTOR_SECRET_X needs", "X has its list")
 }
 
+// A secret holding a scheme, as the old docs had it hold the whole header, stops startup: the
+// variable holds only the key. The error names the variable, never its value, and the check runs
+// as part of the startup checks, with every other problem.
+func TestReadSecretDomains_SecretWithScheme(t *testing.T) {
+	_, err := ReadSecretDomains([]string{
+		"HTTP_CONNECTOR_SECRET_STRIPE=Bearer sk_live_never_shown",
+		"HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS=api.stripe.com",
+		"HTTP_CONNECTOR_SECRET_JIRA=bASIC dXNlcjpwdw==",
+		"HTTP_CONNECTOR_SECRET_JIRA_DOMAINS=example.atlassian.net",
+		"HTTP_CONNECTOR_SECRET_GH=token ghp_never_shown",
+		"HTTP_CONNECTOR_SECRET_GH_DOMAINS=api.github.com",
+		"HTTP_CONNECTOR_SECRET_OK=BearerToken",
+		"HTTP_CONNECTOR_SECRET_OK_DOMAINS=example.com",
+	})
+	require.EqualError(t, err,
+		`HTTP_CONNECTOR_SECRET_GH looks like "<scheme> <key>": it should hold only the key; the Outbound Connector adds the scheme (Bearer for a bare name in Authorization)`+"\n"+
+			`HTTP_CONNECTOR_SECRET_JIRA starts with "Basic ": it should hold only the key; the Outbound Connector adds the scheme`+"\n"+
+			`HTTP_CONNECTOR_SECRET_STRIPE starts with "Bearer ": it should hold only the key; the Outbound Connector adds the scheme`)
+
+	_, err = load(settings.Map{
+		allowedDomains: "example.com", taskQueue: "q", rateLimit: "0",
+		"HTTP_CONNECTOR_SECRET_STRIPE": "Bearer sk_live_never_shown", "HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS": "api.stripe.com",
+	})
+	require.ErrorContains(t, err, `HTTP_CONNECTOR_SECRET_STRIPE starts with "Bearer "`)
+	require.ErrorContains(t, err, rateLimit, "reported with the other problems")
+	require.NotContains(t, err.Error(), "sk_live_never_shown")
+}
+
 func TestCheckSecretDomains(t *testing.T) {
 	a := newWithWindow(testWindow)
 	a.secretDomains = map[string][]string{
@@ -76,12 +105,11 @@ func TestCheckSecretDomains(t *testing.T) {
 		"HTTP_CONNECTOR_SECRET_ANY":    nil,
 	}
 	key := func(url, envVar string) httpapi.RequestInput {
-		return httpapi.RequestInput{URL: url, APIKeyEnvVar: &envVar}
+		return httpapi.RequestInput{URL: url, QueryParams: query("key", envVar)}
 	}
+	// header names the variable inside the value, not as all of it.
 	header := func(url, envVar string) httpapi.RequestInput {
-		return httpapi.RequestInput{URL: url, Headers: &httpapi.RequestInputHeaders{
-			AdditionalProperties: map[string]string{"X-Api-Key": envVar},
-		}}
+		return httpapi.RequestInput{URL: url, Headers: headers(map[string]string{"X-Api-Key": "key=" + envVar})}
 	}
 
 	for _, ok := range []httpapi.RequestInput{
@@ -134,11 +162,11 @@ func TestCheckSecretDomains(t *testing.T) {
 	require.NotContains(t, err.Error(), "HTTP_CONNECTOR_SECRET_STRIPE")
 }
 
-// A list's variable can't be sent as a secret, as apiKeyEnvVar or as a header's value.
+// A list's variable can't be sent as a secret, in a query parameter or a header.
 func TestValidate_ListIsNotASecret(t *testing.T) {
 	t.Setenv("HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS", "api.stripe.com")
 	for _, req := range []httpapi.RequestInput{
-		{URL: "https://api.stripe.com/", APIKeyEnvVar: new("HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS")},
+		{URL: "https://api.stripe.com/", QueryParams: query("key", "HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS")},
 		{URL: "https://api.stripe.com/", Headers: &httpapi.RequestInputHeaders{
 			AdditionalProperties: map[string]string{"X-Api-Key": "HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS"},
 		}},
@@ -154,7 +182,7 @@ func TestRequest_SecretNotSentToOtherHost(t *testing.T) {
 	srv, hits := countingServer(t, http.StatusOK, "ok")
 	a := newWithWindow(testWindow)
 	a.secretDomains[testSecretVar] = []string{"api.example.com"}
-	_, err := runRequest(t, a, httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new(testSecretVar)})
+	_, err := runRequest(t, a, httpapi.RequestInput{URL: srv.URL, Headers: headers(map[string]string{"Authorization": testSecretVar})})
 	ae := appErr(t, err)
 	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
@@ -163,7 +191,7 @@ func TestRequest_SecretNotSentToOtherHost(t *testing.T) {
 	require.Zero(t, hits.Load(), "nothing sent")
 
 	a.secretDomains[testSecretVar] = []string{"127.0.0.1"}
-	_, err = runRequest(t, a, httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new(testSecretVar)})
+	_, err = runRequest(t, a, httpapi.RequestInput{URL: srv.URL, Headers: headers(map[string]string{"Authorization": testSecretVar})})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, hits.Load())
 }
@@ -272,8 +300,8 @@ func TestCheckSecretsAllowed(t *testing.T) {
 func TestCheckSecretDomains_Exclusions(t *testing.T) {
 	a := newWithWindow(testWindow)
 	a.secretDomains[testSecretVar] = []string{"example.com", "!untrusted.example.com"}
-	require.NoError(t, a.CheckSecretDomains(httpapi.RequestInput{URL: "https://api.example.com/", APIKeyEnvVar: new(testSecretVar)}))
-	err := a.CheckSecretDomains(httpapi.RequestInput{URL: "https://x.untrusted.example.com/", APIKeyEnvVar: new(testSecretVar)})
+	require.NoError(t, a.CheckSecretDomains(httpapi.RequestInput{URL: "https://api.example.com/", QueryParams: query("key", testSecretVar)}))
+	err := a.CheckSecretDomains(httpapi.RequestInput{URL: "https://x.untrusted.example.com/", QueryParams: query("key", testSecretVar)})
 	require.ErrorContains(t, err, testSecretVar+` may not be sent to "x.untrusted.example.com"`)
 }
 
@@ -298,4 +326,22 @@ func TestParseDomains_Exclusions(t *testing.T) {
 	}
 	_, err = ParseDomains(AllowedDomainsEnvVar, "example.com, !sub.example.org", true)
 	require.ErrorContains(t, err, `"!sub.example.org" excludes a host no other entry allows`)
+}
+
+// A secret variable's name may use only upper-case letters, digits and underscores after the
+// prefix: a request names it with those characters (see secretName), so any other name could never
+// be filled in, or would match a shorter variable's name. Its list's name is reported too.
+func TestReadSecretDomains_NameNotUpperCase(t *testing.T) {
+	_, err := ReadSecretDomains([]string{
+		"HTTP_CONNECTOR_SECRET_Stripe=sk_never_shown",
+		"HTTP_CONNECTOR_SECRET_Stripe_DOMAINS=api.stripe.com",
+		"HTTP_CONNECTOR_SECRET_JIRA-KEY=k",
+		"HTTP_CONNECTOR_SECRET_JIRA-KEY_DOMAINS=example.atlassian.net",
+		"HTTP_CONNECTOR_SECRET_OK_2=k",
+		"HTTP_CONNECTOR_SECRET_OK_2_DOMAINS=example.com",
+	})
+	require.EqualError(t, err,
+		`HTTP_CONNECTOR_SECRET_JIRA-KEY: after HTTP_CONNECTOR_SECRET_, a secret's name may use only A-Z, 0-9 and _, so a request can name it; rename it`+"\n"+
+			`HTTP_CONNECTOR_SECRET_Stripe: after HTTP_CONNECTOR_SECRET_, a secret's name may use only A-Z, 0-9 and _, so a request can name it; rename it`)
+	require.NotContains(t, err.Error(), "never_shown")
 }

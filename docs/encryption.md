@@ -89,13 +89,13 @@ codec server's encoding runs first, then the compiled-in codecs.
 
 | | Encrypted | Not encrypted |
 |---|---|---|
-| **Outbound Connector** | Each `request`'s input (the URL, method, headers, query parameters, body and username) and its result (the response's status, headers and body), and the same as the `Request` activity's input and result. Errors it returns: their details (on a non-2xx response, the response's status, headers and body), messages (which name the URL) and stack traces. | Each error's type. The activity ID (`http-<Nexus request ID>`: no request content). The endpoint, service and operation names. |
+| **Outbound Connector** | Each `request`'s input (the URL, method, headers, query parameters and body) and its result (the response's status, headers and body), and the same as the `Request` activity's input and result. Errors it returns: their details (the `RequestOutput`: on a non-2xx response, the response's status, headers and body), messages (which name the URL) and stack traces. | Whether each error is retryable. The activity ID (`http-<Nexus request ID>`: no request content). The endpoint, service and operation names. |
 | **The HTTP API** | | Requests and responses: the Outbound Connector sends what the caller passed, decrypted, and reads the response as the API sends it. Use `https` URLs to keep them encrypted on the network. |
 
 **Errors are encrypted too.** With a codec set, the Outbound Connector uses a failure converter that
 encrypts each error's details, message and stack trace (`EncodeCommonAttributes`). Temporal then
-stores the message as `Encoded failure`; the error's type (such as `InvalidRequest`) and whether it
-is retryable stay readable, so callers can still branch on them. Your workers need the same failure
+stores the message as `Encoded failure`; whether the error is retryable stays readable, but its
+detail, with the HTTP status, does not. Your workers need the same failure
 converter to read the messages: `temporal.NewDefaultFailureConverter` with your data converter and
 `EncodeCommonAttributes: true`; the demo's ENCRYPTION block sets it. Without it, a worker sees `Encoded failure` and no error is
 raised. The Temporal UI shows the messages through the codec server; without it, `Encoded failure`.

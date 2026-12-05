@@ -75,7 +75,7 @@ func recordingServer(t *testing.T, ch chan<- sent) *httptest.Server {
 // never sent; a header with a literal value is.
 func TestRequest_RedirectDropsSecretsOffSite(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
-	t.Setenv(SecretEnvPrefix+"AUTH", "Bearer t0ken")
+	t.Setenv(SecretEnvPrefix+"AUTH", "t0ken")
 	got := make(chan sent, 1)
 	target := recordingServer(t, got)
 	onSite := target.URL + "/landing"
@@ -91,12 +91,11 @@ func TestRequest_RedirectDropsSecretsOffSite(t *testing.T) {
 			a := anySecretHost(newWithWindow(testWindow))
 			a.allowRedirects = true
 			_, err := runRequest(t, a, httpapi.RequestInput{
-				URL:          redirectingServer(t, tc.target).URL,
-				APIKeyEnvVar: new(testSecretVar),
-				APIKeyParam:  new("key"),
+				URL:         redirectingServer(t, tc.target).URL,
+				QueryParams: query("key", testSecretVar),
 				Headers: &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{
-					"X-Api-Key":     testSecretVar,
-					"Authorization": SecretEnvPrefix + "AUTH",
+					"X-Api-Key":     "key=" + testSecretVar,
+					"Authorization": "Bearer " + SecretEnvPrefix + "AUTH",
 					"X-Literal":     "plain",
 				}},
 			})
@@ -106,7 +105,7 @@ func TestRequest_RedirectDropsSecretsOffSite(t *testing.T) {
 			require.Empty(t, s.referer)
 			require.Equal(t, "plain", s.literal)
 			if tc.keep {
-				require.Equal(t, sent{"/landing", "s3cr3t", "Bearer t0ken", "", "plain"}, s)
+				require.Equal(t, sent{"/landing", "key=s3cr3t", "Bearer t0ken", "", "plain"}, s)
 			} else {
 				require.Equal(t, sent{"/landing", "", "", "", "plain"}, s)
 			}

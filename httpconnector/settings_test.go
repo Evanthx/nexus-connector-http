@@ -1,40 +1,42 @@
-package setup
+package httpconnector
 
 import (
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/temporalio/nexus-connector-http/httpconnector"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 )
 
 const (
-	allowedDomains = httpconnector.AllowedDomainsEnvVar
-	allowRedirects = httpconnector.AllowRedirectsEnvVar
-	attemptTimeout = httpconnector.AttemptTimeoutEnvVar
-	rateLimit      = httpconnector.RateLimitMinutesEnvVar
-	maxDuration    = httpconnector.MaxDurationEnvVar
-	secretPrefix   = httpconnector.SecretEnvPrefix
-	taskQueue      = httpconnector.TaskQueueEnvVar
-	domainsSuffix  = httpconnector.SecretDomainsSuffix
+	allowedDomains = AllowedDomainsEnvVar
+	allowRedirects = AllowRedirectsEnvVar
+	attemptTimeout = AttemptTimeoutEnvVar
+	rateLimit      = RateLimitMinutesEnvVar
+	maxDuration    = MaxDurationEnvVar
+	secretPrefix   = SecretEnvPrefix
+	taskQueue      = nexushost.TaskQueueEnvVar
+	domainsSuffix  = SecretDomainsSuffix
 )
 
-// load is the Outbound Connector's configuration in env, as the program loads it.
-func load(env settings.Map) (httpconnector.Config, error) {
-	vals, err := Outbound.Load(env)
+// outbound is every variable the Outbound Connector reads, as nexushost loads them.
+var outbound = nexushost.Program(Connector{})
+
+// load is the connector's configuration in env, as the Outbound Connector loads it.
+func load(env settings.Map) (Config, error) {
+	vals, err := outbound.Load(env)
 	if err != nil {
-		return httpconnector.Config{}, err
+		return Config{}, err
 	}
-	return Config(vals), nil
+	return ConfigFrom(vals), nil
 }
 
 // With only the required variables set, every other setting is its default.
 func TestConfig_Defaults(t *testing.T) {
 	cfg, err := load(settings.Map{allowedDomains: "example.com", taskQueue: "q"})
 	require.NoError(t, err)
-	require.Equal(t, httpconnector.Config{
-		TaskQueue:       "q",
+	require.Equal(t, Config{
 		AllowedDomains:  []string{"example.com"},
 		AttemptTimeout:  60 * time.Second,
 		RateLimitWindow: 5 * time.Minute,
@@ -58,8 +60,7 @@ func TestConfig_ReadsOnlyItsEnv(t *testing.T) {
 		secretPrefix + "PAGE" + domainsSuffix: "api.example.com",
 	})
 	require.NoError(t, err)
-	require.Equal(t, httpconnector.Config{
-		TaskQueue:       "from-the-env",
+	require.Equal(t, Config{
 		AllowedDomains:  []string{"example.com"},
 		AllowRedirects:  true,
 		AttemptTimeout:  30 * time.Second,
@@ -89,7 +90,7 @@ func TestAllowedDomains(t *testing.T) {
 		require.ErrorContains(t, err, "set "+allowedDomains+": a comma-separated list", "value %q", unset)
 	}
 
-	for _, disable := range []string{httpconnector.DisableAllowlist, " disable allowlist "} {
+	for _, disable := range []string{DisableAllowlist, " disable allowlist "} {
 		domains, err := allowedDomainsSetting.Get(settings.Map{allowedDomains: disable})
 		require.NoError(t, err)
 		require.Nil(t, domains, "value %q allows any host", disable)
@@ -105,7 +106,7 @@ func TestAllowedDomains(t *testing.T) {
 
 	for _, bad := range []string{
 		"temporal.io,", "a.com,,b.com", "https://temporal.io", "temporal.io:443", "temporal.io/docs",
-		"*.temporal.io", ".temporal.io", "temporal..io", "temporal io", "temporal.io," + httpconnector.DisableAllowlist,
+		"*.temporal.io", ".temporal.io", "temporal..io", "temporal io", "temporal.io," + DisableAllowlist,
 		"com", "temporal.io,io", "localhost", "*", "",
 		// An exclusion must be under a listed domain, and a list can't be only exclusions.
 		"!docs.temporal.io", "temporal.io, !temporal.io", "temporal.io, !example.com", "temporal.io, !",
@@ -164,14 +165,14 @@ func TestMaxDuration(t *testing.T) {
 
 // Every secret needs its list.
 func TestSecretDomains(t *testing.T) {
-	_, err := load(settings.Map{allowedDomains: httpconnector.DisableAllowlist, secretPrefix + "NEWTEST": "v"})
+	_, err := load(settings.Map{allowedDomains: DisableAllowlist, secretPrefix + "NEWTEST": "v"})
 	require.ErrorContains(t, err, secretPrefix+"NEWTEST needs "+secretPrefix+"NEWTEST_DOMAINS")
 }
 
 // Every variable the Outbound Connector names has an entry in Outbound, with help.
 func TestOutbound_ListsEveryVariable(t *testing.T) {
 	listed := map[string]string{}
-	for _, v := range Outbound.Variables() {
+	for _, v := range outbound.Variables() {
 		listed[v.Name] = v.Help
 	}
 	for _, name := range []string{allowedDomains, allowRedirects, attemptTimeout, rateLimit, maxDuration,
@@ -179,9 +180,9 @@ func TestOutbound_ListsEveryVariable(t *testing.T) {
 		require.NotEmpty(t, listed[name], name)
 	}
 	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"} {
-		require.NotNil(t, Outbound.External(name), "%s is read by Go, not the Outbound Connector", name)
+		require.NotNil(t, outbound.External(name), "%s is read by Go, not the Outbound Connector", name)
 	}
-	require.True(t, Outbound.IsSecret(secretPrefix+"STRIPE"))
-	require.False(t, Outbound.IsSecret(secretPrefix+"STRIPE"+domainsSuffix))
-	require.True(t, Outbound.IsSecret("TEMPORAL_API_KEY"))
+	require.True(t, outbound.IsSecret(secretPrefix+"STRIPE"))
+	require.False(t, outbound.IsSecret(secretPrefix+"STRIPE"+domainsSuffix))
+	require.True(t, outbound.IsSecret("TEMPORAL_API_KEY"))
 }

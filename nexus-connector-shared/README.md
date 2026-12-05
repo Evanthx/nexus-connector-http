@@ -17,6 +17,9 @@ repo has a copy. Moving to the module is then only a change of import path.
 | `codec` | Encryption: adds the user's payload codec (`TEMPORAL_CODEC_ENDPOINT`, or compiled in) to the client, encrypting payloads and errors, and checks it works at startup. | `temporalclient`, `startup` |
 | `startup` | How a program starts: collect every problem before exiting, connect to Temporal, then wait for the payload codec and the program's own system. | Every program's `main` |
 | `report` | The startup report's format: settings in sections, defaults marked, durations as people write them, then what the program will do. | Every program |
+| `connector` | The contract between a connector and its host: `Connector` (its settings and how to build it) and `Instance` (register its Nexus service and activities, wait for its system, report, close). | Every connector, `nexushost` |
+| `nexushost` | Runs any `Connector` as a Nexus service, the Outbound Connector: owns `NEXUS_TASK_QUEUE`, the Temporal connection, startup, the report, the worker and shutdown. `Program(conn)` is every variable it reads, for the setup page and docs; `Main(conn)` is a connector's whole `main`. | Each repo's `cmd/outbound`, `configui` |
+| `callplugin` | The calling plugin: a worker plugin for callers that holds the Nexus endpoint for a connector's service, so workflows (`Endpoint`) and activities (`ActivityEndpoint`) needn't name it. Each connector wraps it in a typed caller package. | Each connector's caller package |
 | `deadline` | How long an Outbound Connector's call may take: its limit, ending `CallbackMargin` before the caller's Nexus operation times out. | Outbound Connectors |
 | `nexussend` | How an Inbound Connector sends each message, one operation per message: starts the standalone Nexus operation (never twice for one ID, even after a failure), and retries until it starts. | Inbound Connectors |
 | `configui` | The setup page: `configui.go` serves it, `page.go` is what it shows, `check.go` is its Test, `redact.go` keeps secrets out of the Test's messages, `temporal.go` is the Temporal check. Each repo's `configui` command lists its programs and their own checks in `connector.go`. | Each repo's `configui` |
@@ -24,10 +27,21 @@ repo has a copy. Moving to the module is then only a change of import path.
 | `test/codectest` | Test helpers: a codec server for the demo codec, a client using it, and a check that a payload is encrypted. | End-to-end tests |
 | `test/configuitest` | Test helpers for a repo's setup page. | Each repo's `configui` tests |
 
-A connector's `main` reads as its steps, with encryption and the rest handled here:
+An Outbound Connector's `main` is `nexushost`, which does every startup step (settings, Temporal,
+encryption, the report, waiting for the system, the worker) for the connector it is given:
 
 ```go
-s := startup.New("Outbound Connector", env)
+func main() {
+	if err := nexushost.Main(myconnector.Connector{}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+An Inbound Connector isn't a worker, so it uses `startup` directly, and its `main` reads as its steps:
+
+```go
+s := startup.New("Inbound Connector", env)
 cfg, err := configFrom(env)
 s.Config(err)
 opts, c := s.Temporal()

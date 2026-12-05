@@ -12,7 +12,7 @@ import (
 const AllowRedirectsEnvVar = "HTTP_CONNECTOR_ALLOW_REDIRECTS"
 
 // checkRedirect returns the http.Client CheckRedirect policy for a request whose secretHeaders,
-// from secretHeaderVars, were filled from the Outbound Connector's secret variables.
+// from secretHeaders, were filled from the Outbound Connector's secret variables.
 //
 // Unless AllowRedirectsEnvVar is true, no redirect is followed: Request gets the 3xx itself as
 // the response, which fails, not retried. Otherwise it is http.Client's default policy (at
@@ -24,11 +24,11 @@ const AllowRedirectsEnvVar = "HTTP_CONNECTOR_ALLOW_REDIRECTS"
 //     an allowed site can't send the request elsewhere. It fails with a redirectNotAllowedError,
 //     which Send turns into a non-retryable error naming the host.
 //   - Referer is never sent: http.Client sets it to the previous URL, query included, which would
-//     carry an apiKeyParam key to the next host.
+//     carry a key in a query parameter to the next host.
 //   - Once a redirect leaves the original host and its subdomains, the secret headers are dropped
 //     too, as http.Client itself drops Authorization and Cookie (see leftSite). Headers the caller
 //     set to a literal value are sent on, as http.Client does.
-func (a *HTTPActivities) checkRedirect(secretHeaders map[string]string) func(*http.Request, []*http.Request) error {
+func (a *HTTPActivities) checkRedirect(secretHeaders []string) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if !a.allowRedirects {
 			return http.ErrUseLastResponse
@@ -44,7 +44,7 @@ func (a *HTTPActivities) checkRedirect(secretHeaders map[string]string) func(*ht
 		}
 		req.Header.Del("Referer")
 		if leftSite(req, via) {
-			for name := range secretHeaders {
+			for _, name := range secretHeaders {
 				req.Header.Del(name)
 			}
 		}

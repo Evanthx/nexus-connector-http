@@ -69,7 +69,7 @@ Cancelling a caller workflow cancels the Outbound Connector activity. Any attemp
 
 ## Rate limiting
 
-The Outbound Connector keeps an in-memory cache of rate-limited keys. The key for a request is its URL plus the identity of the caller: the basic auth username, else the API key variable name, else the `Authorization` header's variable name, else `anon`.
+The Outbound Connector keeps an in-memory cache of rate-limited keys. The key for a request is its URL plus the identity of the caller: the names of the secret variables the request names (never their values), else `anon`.
 
 - When an endpoint answers **429**, the key is cached for the rate-limit window and the request fails with a retryable error whose `NextRetryDelay` is the window. If the 429 has a `Retry-After` header (seconds or an HTTP date) asking for less time than the window, the key is cached for that long instead. A longer, zero, past or unreadable `Retry-After` is ignored.
 - While a key is cached, every request with the same key fails **without being sent** (`statusCode` 0 in its detail), and retries when the key expires (`NextRetryDelay`).

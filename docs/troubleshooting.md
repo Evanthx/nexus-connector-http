@@ -28,7 +28,7 @@ Common errors, their causes, and fixes.
 
 **`scheme must be http or https`**: the URL uses a scheme the Outbound Connector does not support, such as `ftp://`.
 
-**`HTTP_CONNECTOR_SECRET_X may not be sent to "..."`**: the request names a secret, as `apiKeyEnvVar` or a header's value, whose `_DOMAINS` list doesn't include the URL's host. Add the host to `HTTP_CONNECTOR_SECRET_X_DOMAINS` if the secret belongs there, or use the right secret for that host.
+**`HTTP_CONNECTOR_SECRET_X may not be sent to "..."`**: the request names a secret, in a header or query parameter value, whose `_DOMAINS` list doesn't include the URL's host. Add the host to `HTTP_CONNECTOR_SECRET_X_DOMAINS` if the secret belongs there, or use the right secret for that host.
 
 **`domain "..." is not on the Outbound Connector's list of allowed domains`**: `HTTP_CONNECTOR_ALLOWED_DOMAINS` is set and the request URL's host is not on it. Add the domain to the list, or set the variable to `DISABLE ALLOWLIST`. See [Usage — allowed domains](usage.md#allowed-domains).
 
@@ -42,15 +42,15 @@ A workflow that never advances past the Nexus operation usually means one of:
 
 ## Calls fail after retrying
 
-**`Transient: ... returned status 503`** (or similar 5xx): the target server is returning errors. The Outbound Connector retried until shortly before the caller's timeout. See [Errors — timeouts](errors.md#timeouts) to understand when retries stop.
+**`... returned status 503`** (or similar 5xx), retryable: the target server is returning errors. The Outbound Connector retried until shortly before the caller's timeout. See [Errors — timeouts](errors.md#timeouts) to understand when retries stop.
 
-**`RateLimited`**: the target server returned 429. The Outbound Connector waited for the rate-limit window (`HTTP_CONNECTOR_RATE_LIMIT_MINUTES`, default 5 minutes) but the caller's timeout ran out before another window fit. Increase the caller's `ScheduleToCloseTimeout` or reduce the rate-limit window.
+**`... returned status 429`** or **`rate limited (cached) for ...`**: the target server returned 429. The Outbound Connector waited for the rate-limit window (`HTTP_CONNECTOR_RATE_LIMIT_MINUTES`, default 5 minutes) but the caller's timeout ran out before another window fit. Increase the caller's `ScheduleToCloseTimeout` or reduce the rate-limit window.
 
-**`ClientError: ... returned status 301`** (or 302, 303, 307, 308): redirects are off by default. Request the URL in the error details' `Location` directly, or set `HTTP_CONNECTOR_ALLOW_REDIRECTS=true` on the Outbound Connector. See [Usage — redirects](usage.md#redirects).
+**`... returned status 301`** (or 302, 303, 307, 308), not retried: redirects are off by default. Request the URL in the error details' `Location` directly, or set `HTTP_CONNECTOR_ALLOW_REDIRECTS=true` on the Outbound Connector. See [Usage — redirects](usage.md#redirects).
 
-**`ClientError: ... redirected to "...", which is not on the Outbound Connector's list of allowed domains`**: a redirect took the request to a host not in `HTTP_CONNECTOR_ALLOWED_DOMAINS`. The redirect target host must be added to the list if the redirect is expected. See [Usage — allowed domains](usage.md#allowed-domains).
+**`... redirected to "...", which is not on the Outbound Connector's list of allowed domains`**: a redirect took the request to a host not in `HTTP_CONNECTOR_ALLOWED_DOMAINS`. The redirect target host must be added to the list if the redirect is expected. See [Usage — allowed domains](usage.md#allowed-domains).
 
-**`ClientError: ... TLS certificate`**: the target server's certificate did not verify. The Outbound Connector treats this as a non-retryable error. Check that the URL is correct and the server's certificate is valid.
+**`... tls: failed to verify certificate`**: the target server's certificate did not verify. The Outbound Connector treats this as a non-retryable error. Check that the URL is correct and the server's certificate is valid.
 
 ## Response body is `[REDACTED]`
 

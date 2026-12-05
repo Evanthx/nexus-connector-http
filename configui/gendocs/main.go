@@ -9,12 +9,13 @@ import (
 	"log"
 	"os"
 
+	"github.com/temporalio/nexus-connector-http/httpconnector"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
-	"github.com/temporalio/nexus-connector-http/setup"
 )
 
 // programs are the programs whose variables the docs list, in order.
-var programs = []*settings.Program{setup.Outbound}
+var programs = []*settings.Program{nexushost.Program(httpconnector.Connector{})}
 
 func main() {
 	path := flag.String("file", "docs/setup.md", "the Markdown file to update")

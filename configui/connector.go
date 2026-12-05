@@ -1,7 +1,8 @@
 package main
 
 // This file is what the setup page knows about this repo's program, the Outbound Connector, and the checks
-// particular to it. The variables themselves come from setup.Outbound. The rest of the page
+// particular to it. The variables themselves come from nexushost.Program(httpconnector.Connector{}).
+// The rest of the page
 // is the configui package in nexus-connector-shared.
 
 import (
@@ -15,9 +16,9 @@ import (
 	"github.com/temporalio/nexus-connector-http/generated/httpapi"
 	"github.com/temporalio/nexus-connector-http/httpconnector"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/configui"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/temporalclient"
-	"github.com/temporalio/nexus-connector-http/setup"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
@@ -25,11 +26,14 @@ import (
 
 const pageTitle = "HTTP connector setup"
 
+// outbound is every variable the Outbound Connector reads.
+var outbound = nexushost.Program(httpconnector.Connector{})
+
 var programs = []configui.Program{{
-	Settings:      setup.Outbound,
+	Settings:      outbound,
 	ClientOptions: temporalclient.Options,
 	TaskQueue: func(env settings.Env) string {
-		q, _ := setup.TaskQueue.Get(env) // "" when unset: the Settings check reports it
+		q, _ := nexushost.TaskQueue.Get(env) // "" when unset: the Settings check reports it
 		return q
 	},
 	EndpointName:            "http-endpoint",
@@ -42,8 +46,8 @@ var programs = []configui.Program{{
 		},
 		{
 			ID: "secret", Kind: "instance", Family: httpconnector.SecretEnvPrefix, Label: "Send a secret",
-			Help: "Optional. Send this secret with the test request as a Bearer token, as a request naming it in " +
-				"`apiKeyEnvVar` would. The URL's host must be in its allowed domains.",
+			Help: "Optional. Send this secret with the test request as a Bearer token, as a request whose " +
+				"`Authorization` header is the secret's name would. The URL's host must be in its allowed domains.",
 		},
 	},
 	Check: checkOutbound,
@@ -54,12 +58,12 @@ var programs = []configui.Program{{
 // sent through the Outbound Connector's Request activity.
 func checkOutbound(_ context.Context, env settings.Env, fields map[string]string) configui.Check {
 	c := configui.Check{Title: "Outbound Connector"}
-	vals, err := setup.Outbound.Load(env)
+	vals, err := outbound.Load(env)
 	if err != nil {
 		c.Skipped = "Fix the settings first."
 		return c
 	}
-	a := httpconnector.New(setup.Config(vals), env)
+	a := httpconnector.New(httpconnector.ConfigFrom(vals), env)
 	c.Passed = a.Describe()
 	if err := a.CheckSecretsAllowed(); err != nil {
 		c.Problems = strings.Split(err.Error(), "\n")
@@ -72,7 +76,7 @@ func checkOutbound(_ context.Context, env settings.Env, fields map[string]string
 	label := "GET " + url
 	if name := fields["secret"]; name != "" {
 		envVar := httpconnector.SecretEnvPrefix + name
-		req.APIKeyEnvVar = &envVar
+		req.Headers = &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{"Authorization": envVar}}
 		label += " with " + envVar
 	}
 	out, err := sendTest(a, req)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -24,24 +25,40 @@ const SecretDomainsSuffix = "_DOMAINS"
 // secret variable is one that
 // starts with SecretEnvPrefix, doesn't end with SecretDomainsSuffix, and isn't empty. A nil list,
 // from DisableAllowlist, allows any host the allowlist allows. It reports every secret without a
-// valid list, and every list whose secret is unset or empty, in one error. The error names
-// variables, never values, in case a secret was put in a list's variable by mistake.
+// valid list, every list whose secret is unset or empty, and every secret that starts with a scheme
+// (see checkNoScheme), in one error. The error names variables, never values, in case a secret was
+// put in a list's variable by mistake.
 func ReadSecretDomains(environ []string) (map[string][]string, error) {
 	secretVars := make(map[string]bool)
 	lists := make(map[string]string) // secret variable → its list's value
+	badNames := make(map[string]bool)
+	var schemeErrs []error
 	for _, kv := range environ {
 		name, v, _ := strings.Cut(kv, "=")
 		if !strings.HasPrefix(name, SecretEnvPrefix) {
+			continue
+		}
+		if base := strings.TrimSuffix(name, SecretDomainsSuffix); !isSecretName(base) {
+			badNames[base] = true
 			continue
 		}
 		if secretVar, ok := strings.CutSuffix(name, SecretDomainsSuffix); ok {
 			lists[secretVar] = v
 		} else if v != "" {
 			secretVars[name] = true
+			if err := checkNoScheme(name, v); err != nil {
+				schemeErrs = append(schemeErrs, err)
+			}
 		}
 	}
 	domains := make(map[string][]string, len(secretVars))
 	var errs []error
+	for _, name := range slices.Sorted(maps.Keys(badNames)) {
+		errs = append(errs, fmt.Errorf("%s: after %s, a secret's name may use only A-Z, 0-9 and _, so a request can name it; rename it",
+			name, SecretEnvPrefix))
+	}
+	slices.SortFunc(schemeErrs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+	errs = append(errs, schemeErrs...)
 	for _, name := range slices.Sorted(maps.Keys(secretVars)) {
 		listVar := name + SecretDomainsSuffix
 		v, ok := lists[name]
@@ -70,16 +87,38 @@ func ReadSecretDomains(environ []string) (map[string][]string, error) {
 	return domains, errors.Join(errs...)
 }
 
-// CheckSecretDomains reports an error if req names a secret variable, as apiKeyEnvVar or as a
-// header's whole value, that may not be sent to req's host: the host must be one of the domains in
+// checkNoScheme reports an error if the secret variable name's value, v, starts with a scheme: the
+// variable holds only the key, and the Outbound Connector adds the scheme (see fillHeader). This
+// also catches a variable set up the old way, holding the whole Authorization header. Bearer and
+// Basic, in any letter case, are named; any other value of the form "<scheme> <key>", one word and
+// a space then text with no space, such as "token ghp_x", is refused too, or it would be sent as
+// "Bearer token ghp_x". The error names the variable, never its value.
+func checkNoScheme(name, v string) error {
+	for _, scheme := range []string{"Bearer ", "Basic "} {
+		if len(v) >= len(scheme) && strings.EqualFold(v[:len(scheme)], scheme) {
+			return fmt.Errorf("%s starts with %q: it should hold only the key; the Outbound Connector adds the scheme", name, scheme)
+		}
+	}
+	if schemeAndKey.MatchString(v) {
+		return fmt.Errorf("%s looks like \"<scheme> <key>\": it should hold only the key; the Outbound Connector adds the scheme (Bearer for a bare name in Authorization)", name)
+	}
+	return nil
+}
+
+// schemeAndKey matches a value of the form "<scheme> <key>": an HTTP auth scheme name (RFC 9110
+// token characters), one space, then a key with no space.
+var schemeAndKey = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+.^_|~-]+ [^ ]+$`)
+
+// CheckSecretDomains reports an error if req names a secret variable, in a header or query
+// parameter value, that may not be sent to req's host: the host must be one of the domains in
 // the variable's SecretDomainsSuffix list or a subdomain of one, matched as for
 // AllowedDomainsEnvVar. The request operation calls it before starting the activity, and
 // Request before sending. The error names variables and the host, never a value.
 //
 // Redirects need no check of their own. A redirect is sent a secret only while it stays on the
 // original host or its subdomains, all of which are in the list since the original host is: the
-// Outbound Connector drops secret headers once a redirect leaves (see checkRedirect), http.Client drops the
-// Authorization header an apiKeyEnvVar key goes in, and a key in the query isn't carried over.
+// Outbound Connector drops secret headers once a redirect leaves (see checkRedirect), and a key in the
+// query isn't carried over.
 func (a *HTTPActivities) CheckSecretDomains(req httpapi.RequestInput) error {
 	vars := requestSecretVars(req)
 	if len(vars) == 0 {
@@ -125,15 +164,23 @@ func (a *HTTPActivities) CheckSecretsAllowed() error {
 	return errors.Join(errs...)
 }
 
-// requestSecretVars are the secret variables req names, sorted: its apiKeyEnvVar, and each
-// variable a header's whole value names (see secretHeaderVars).
+// requestSecretVars are the secret variables req names, sorted, once each: every name in a header or
+// query parameter value (see secretName). The URL and the body are never searched.
 func requestSecretVars(req httpapi.RequestInput) []string {
 	set := make(map[string]bool)
-	if v := value(req.APIKeyEnvVar); strings.HasPrefix(v, SecretEnvPrefix) {
-		set[v] = true
+	if req.Headers != nil {
+		for _, v := range req.Headers.AdditionalProperties {
+			for _, name := range secretNames(v) {
+				set[name] = true
+			}
+		}
 	}
-	for _, v := range secretHeaderVars(req) {
-		set[v] = true
+	if req.QueryParams != nil {
+		for _, v := range req.QueryParams.AdditionalProperties {
+			for _, name := range secretNames(v) {
+				set[name] = true
+			}
+		}
 	}
 	return slices.Sorted(maps.Keys(set))
 }

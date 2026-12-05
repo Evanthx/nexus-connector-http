@@ -14,10 +14,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/temporalio/nexus-connector-http/generated/httpapi"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/connector"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -27,15 +30,10 @@ import (
 	"go.temporal.io/sdk/worker"
 )
 
-// TaskQueueEnvVar names the task queue the Outbound Connector polls and its Nexus endpoint targets.
-// It is required: there is no default, so two deployments never share one by accident.
-const TaskQueueEnvVar = "NEXUS_TASK_QUEUE"
-
 // HTTPActivities is the HTTP connector's calls, Send and the Request activity that runs it, plus
-// the rate-limit cache they share. Register one instance per worker, so every call on that worker shares the
-// cache.
+// the rate-limit cache they share: the connector, configured (a connector.Instance). Register one
+// instance per worker, so every call on that worker shares the cache.
 type HTTPActivities struct {
-	taskQueue      string // the task queue the Outbound Connector polls (TaskQueueEnvVar)
 	lim            *limiter
 	domains        []string      // allowed domains; nil allows any host (DisableAllowlist)
 	allowRedirects bool          // whether redirects are followed
@@ -48,11 +46,9 @@ type HTTPActivities struct {
 	env settings.Env
 }
 
-// Config is the Outbound Connector's configuration. The setup package reads it from the
-// environment variables named here, checking each.
+// Config is the HTTP connector's configuration. ConfigFrom reads it from the environment variables
+// named here (see Connector.Settings), checking each.
 type Config struct {
-	// TaskQueue is the task queue the Outbound Connector polls (TaskQueueEnvVar).
-	TaskQueue string
 	// AllowedDomains are the hosts requests may go to, each with its subdomains
 	// (AllowedDomainsEnvVar), lower case; nil allows any host (DisableAllowlist).
 	AllowedDomains []string
@@ -74,7 +70,6 @@ type Config struct {
 // from env when a request names one.
 func New(cfg Config, env settings.Env) *HTTPActivities {
 	return &HTTPActivities{
-		taskQueue:      cfg.TaskQueue,
 		lim:            newLimiter(cfg.RateLimitWindow),
 		domains:        cfg.AllowedDomains,
 		allowRedirects: cfg.AllowRedirects,
@@ -84,6 +79,8 @@ func New(cfg Config, env settings.Env) *HTTPActivities {
 		env:            env,
 	}
 }
+
+var _ connector.Instance = (*HTTPActivities)(nil)
 
 // Register registers the HTTPService Nexus service and the Request activity on w. Everything uses
 // a, so every call on the worker shares one rate-limit cache.
@@ -95,7 +92,7 @@ func New(cfg Config, env settings.Env) *HTTPActivities {
 // it starts Request as a standalone activity that ends shortly before the operation times out.
 // The activity ID comes from the Nexus request ID, so a retried start of the same operation
 // reaches the same activity.
-func Register(w worker.Registry, a *HTTPActivities) {
+func (a *HTTPActivities) Register(w worker.Registry) {
 	svc := nexus.NewService(httpapi.HTTPService.ServiceName)
 	op := temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[httpapi.RequestInput, httpapi.RequestOutput]{
 		Name: httpapi.HTTPService.Request.Name(),
@@ -127,8 +124,14 @@ func Register(w worker.Registry, a *HTTPActivities) {
 	})
 	svc.MustRegister(op)
 	w.RegisterNexusService(svc)
-	w.RegisterActivity(a.Request)
+	w.RegisterActivityWithOptions(a.Request, activity.RegisterOptions{})
 }
+
+// Wait returns nil at once: the HTTP connector has nothing to wait for before it serves.
+func (a *HTTPActivities) Wait(context.Context) error { return nil }
+
+// Close does nothing: the HTTP connector holds nothing open between requests.
+func (a *HTTPActivities) Close() error { return nil }
 
 // The retry policy backs off from backoffInitial, three times longer each attempt, up to
 // backoffMax: 5s, 15s, 45s, 2m15s, then every 5m. A failing endpoint is rarely helped by being
@@ -142,6 +145,10 @@ const (
 // maxResponseBytes is the largest response body Request reads. A larger one couldn't be
 // returned within Temporal's payload size limit (2 MB by default) anyway.
 const maxResponseBytes = 2 << 20
+
+// logBodyBytes is how much of a response body that can't be returned is logged: the first bytes of
+// it quoted, with secrets redacted.
+const logBodyBytes = 256
 
 // maxRedirects is how many redirects a request follows, as http.Client does by default.
 const maxRedirects = 10
@@ -226,7 +233,7 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 
 	secrets := secrets(a.env, req)
 	start := time.Now()
-	resp, err := (&http.Client{Timeout: a.requestTimeout(), CheckRedirect: a.checkRedirect(secretHeaderVars(req))}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: a.requestTimeout(), CheckRedirect: a.checkRedirect(secretHeaders(req))}).Do(httpReq)
 	if err != nil {
 		// A *url.Error repeats the URL sent, which can have the API key in its query; req.URL can't.
 		var urlErr *url.Error
@@ -285,7 +292,28 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 		return httpapi.RequestOutput{}, finalError(msg, out)
 	}
 
-	out.Body = redact(string(body), secrets)
+	// The contract's body is a string, so it must be text: JSON would silently replace invalid bytes
+	// with U+FFFD. A 2xx with such a body fails, not retried, saying the request was received:
+	// sending it again would repeat whatever it did. Any other status keeps its own result (see
+	// ApplyStatus), so a 429 or 503 is still retried, with the response but not its body.
+	text := utf8.Valid(body)
+	if !text {
+		// Redact before cutting: a secret that crosses the cut would no longer match.
+		start := redact(strconv.Quote(string(body)), secrets)
+		start = start[:min(len(start), logBodyBytes)]
+		logger.Warn("Response body isn't text (UTF-8), so it isn't returned", "url", redact(req.URL, secrets),
+			"status", resp.StatusCode, "contentType", resp.Header.Get("Content-Type"), "bodyBytes", len(body),
+			"bodyStart", start)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			msg := fmt.Sprintf("%s received the request and answered with status %d, but the response body isn't text (UTF-8), so it can't be returned",
+				req.URL, resp.StatusCode)
+			return httpapi.RequestOutput{}, finalError(msg, out)
+		}
+	}
+
+	if text {
+		out.Body = redact(string(body), secrets)
+	}
 	if err := a.ApplyStatus(ctx, req, resp.StatusCode, out); err != nil {
 		return httpapi.RequestOutput{}, err
 	}

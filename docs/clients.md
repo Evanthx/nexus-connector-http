@@ -20,7 +20,7 @@ it writes, for one language:
 - a service definition you pass to that language's Nexus client.
 
 It doesn't write the call itself; you still use your Temporal SDK's Nexus client, as in
-[Usage](usage.md).
+[Calling it through Nexus directly](calling-nexus.md).
 
 ## Go
 
@@ -30,7 +30,9 @@ Go types are already generated and committed in this repo, in `generated/httpapi
 import "github.com/temporalio/nexus-connector-http/generated/httpapi"
 ```
 
-[Usage](usage.md#call-from-a-go-workflow) shows a complete call.
+[Calling it through Nexus directly](calling-nexus.md#go) shows a complete call, and
+[Calling it with the plugin](calling-with-plugin.md) a shorter one, plus a drop-in
+`http.Client`.
 
 ## Other languages
 

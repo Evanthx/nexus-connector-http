@@ -15,11 +15,12 @@ Run every command below from the repository root. Steps 1 and 3 keep running; gi
 ```bash
 temporal server start-dev \
   --dynamic-config-value activity.enableCallbacks=true \
+  --dynamic-config-value nexusoperation.enableStandalone=true \
   --namespace connectors \
   --namespace http-testcaller
 ```
 
-This creates two namespaces: `connectors` for the Outbound Connector and `http-testcaller` for the test workflow. `activity.enableCallbacks` lets a standalone activity complete a Nexus operation, which the Outbound Connector needs. Without it every call fails with `handler error (BAD_REQUEST)` and the Outbound Connector logs `completion callbacks are not enabled for this namespace`.
+This creates two namespaces: `connectors` for the Outbound Connector and `http-testcaller` for the test workflow. `activity.enableCallbacks` lets a standalone activity complete a Nexus operation, which the Outbound Connector needs. Without it every call fails with `handler error (BAD_REQUEST)` and the Outbound Connector logs `completion callbacks are not enabled for this namespace`. `nexusoperation.enableStandalone` is needed only by callers that use the drop-in `http.Client` from an activity or a plain Go program (`httpclient.ForActivity`, `httpclient.New`), which start standalone Nexus operations; see [Calling it with the plugin](calling-with-plugin.md).
 
 Add `--http-port 7243` if you want to call the endpoint directly over HTTP (see [Usage — call over HTTP](usage.md#call-over-http)).
 
@@ -95,14 +96,14 @@ Failed to connect to Temporal:
 
 ## Environment variables
 
-Set these on the Outbound Connector (`cmd/outbound`). The [setup page](#setup-page) shows the same list and tests your values. The tables below are generated from `setup/settings.go` with `make docs`: change a variable there, not here.
+Set these on the Outbound Connector (`cmd/outbound`). The [setup page](#setup-page) shows the same list and tests your values. The tables below are generated with `make docs` from `nexushost.Program(httpconnector.Connector{})`: the connector's own variables are in `httpconnector/settings.go`, and `NEXUS_TASK_QUEUE` and `TEMPORAL_*` in `nexus-connector-shared/nexushost`. Change a variable there, not here.
 
 <!-- settings:start -->
-### Outbound Connector
+### Nexus service
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-http`. There is no default. Give each Outbound Connector in a namespace its own. |
+| `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets. There is no default. Give each Outbound Connector in a namespace its own. |
 
 ### Allowed hosts
 
@@ -116,7 +117,7 @@ Secrets, such as API keys, that requests name rather than carry, each with the h
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `HTTP_CONNECTOR_SECRET_<NAME>` (secret) |  |  | The secret, such as an API key. Requests name the variable, never the value, in `apiKeyEnvVar` or as the whole value of any header, so the value stays out of workflow history; it is redacted from responses and errors. As a header's value it holds the scheme too, such as `Bearer sk_live_...`. |
+| `HTTP_CONNECTOR_SECRET_<NAME>` (secret) |  |  | The secret, such as an API key: only the key, such as `sk_live_...`, never a scheme such as `Bearer `. Requests name the variable, never the value, in a header or query parameter value, and the Outbound Connector puts the key in its place, so the value stays out of workflow history; an `Authorization` header that is only the name is sent as `Bearer <key>`. It is redacted from responses and errors. A value starting with `Bearer ` or `Basic `, or of the form `<scheme> <key>` such as `token ghp_...`, stops the Outbound Connector at startup, as does a name with anything but A-Z, 0-9 and _ after the prefix. |
 | `HTTP_CONNECTOR_SECRET_<NAME>_DOMAINS` | for each secret |  | Where the secret may be sent: a list like `HTTP_CONNECTOR_ALLOWED_DOMAINS`, such as `api.stripe.com`, or `DISABLE ALLOWLIST` for any host the Outbound Connector may call. A request that would send the secret anywhere else fails without being sent. A secret without its list, or a list without its secret, stops the Outbound Connector at startup. Never a secret itself. |
 
 ### Requests
@@ -127,6 +128,14 @@ Secrets, such as API keys, that requests name rather than carry, each with the h
 | `HTTP_CONNECTOR_ATTEMPT_TIMEOUT_SECONDS` |  | 60 | How long one attempt may take, in whole seconds, at least 10. Each HTTP request times out 5 seconds sooner, so it fails with the Outbound Connector's own retryable error before the attempt times out. A caller's Nexus operation needs at least this plus 10 seconds. |
 | `HTTP_CONNECTOR_RATE_LIMIT_MINUTES` |  | 5 | How long a rate-limit key (the URL plus who is calling) is held back after a 429 response, in whole minutes, at least 1. Until then, requests with that key fail without being sent, and retry when it ends. A `Retry-After` header on the 429 that asks for less time is used instead. |
 | `HTTP_CONNECTOR_MAX_DURATION_MINUTES` |  | 1500 (25 hours) | The longest a call keeps retrying, in whole minutes, at least 1, when the caller's Nexus operation has a longer timeout or none. |
+
+### Network
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `HTTPS_PROXY` |  | none | *Read by Go's HTTP client and gRPC from the process's environment; also as `https_proxy` when unset or empty.* The proxy for the Outbound Connector's requests to `https` URLs and for its connection to Temporal, such as `http://proxy.example:8080`, or `http://user:password@proxy.example:8080` for a proxy that asks for a password. `HTTP_CONNECTOR_ALLOWED_DOMAINS` still checks the host requested, not the proxy. Requests to `localhost` and loopback addresses never use a proxy. |
+| `HTTP_PROXY` |  | none | *Read by Go's HTTP client from the process's environment; also as `http_proxy` when unset or empty.* The proxy for the Outbound Connector's requests to `http` URLs, in the same form as `HTTPS_PROXY`. The connection to Temporal doesn't use it. |
+| `NO_PROXY` |  | none | *Read by Go's HTTP client and gRPC from the process's environment; also as `no_proxy` when unset or empty.* Hosts reached without the proxies, for requests and the connection to Temporal: a comma-separated list of domains (each with its subdomains; with a leading `.`, subdomains only), IP addresses or CIDR ranges, each optionally with a port, or `*` for every host. |
 
 ### Temporal
 
@@ -152,14 +161,6 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | `TEMPORAL_CODEC_ENDPOINT` |  | none: payloads are not encoded | A payload codec server, such as `https://codec.example.com`, to encrypt every payload the program sends to Temporal and decrypt every payload it reads, so data reaches Temporal only encrypted. The same codec server the Temporal UI uses works. The program checks it at startup and waits for it. See [Encryption](encryption.md). |
 | `TEMPORAL_CODEC_AUTH` (secret) |  | none | The `Authorization` header value to send to `TEMPORAL_CODEC_ENDPOINT`, such as `Bearer <token>`. |
 | `TEMPORAL_GRPC_META_<NAME>` (secret) |  |  | The header's value. |
-
-### Network
-
-| Variable | Required | Default | Meaning |
-|---|---|---|---|
-| `HTTPS_PROXY` |  | none | *Read by Go's HTTP client and gRPC from the process's environment; also as `https_proxy` when unset or empty.* The proxy for the Outbound Connector's requests to `https` URLs and for its connection to Temporal, such as `http://proxy.example:8080`, or `http://user:password@proxy.example:8080` for a proxy that asks for a password. `HTTP_CONNECTOR_ALLOWED_DOMAINS` still checks the host requested, not the proxy. Requests to `localhost` and loopback addresses never use a proxy. |
-| `HTTP_PROXY` |  | none | *Read by Go's HTTP client from the process's environment; also as `http_proxy` when unset or empty.* The proxy for the Outbound Connector's requests to `http` URLs, in the same form as `HTTPS_PROXY`. The connection to Temporal doesn't use it. |
-| `NO_PROXY` |  | none | *Read by Go's HTTP client and gRPC from the process's environment; also as `no_proxy` when unset or empty.* Hosts reached without the proxies, for requests and the connection to Temporal: a comma-separated list of domains (each with its subdomains; with a leading `.`, subdomains only), IP addresses or CIDR ranges, each optionally with a port, or `*` for every host. |
 
 <!-- settings:end -->
 

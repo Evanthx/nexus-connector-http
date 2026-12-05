@@ -33,26 +33,15 @@ $defs:
         type: object
         additionalProperties:
           type: string
-        description: "Request headers. A value that starts with HTTP_CONNECTOR_SECRET_ names an environment variable on the Outbound Connector, whose value is sent instead"
+        description: "Request headers. HTTP_CONNECTOR_SECRET_<NAME> anywhere in a value is replaced with that environment variable on the Outbound Connector, which holds only the key. An Authorization value that is only the name is sent as Bearer <key>; Basic user:HTTP_CONNECTOR_SECRET_<NAME> (not base64) is sent as Basic base64(user:<key>)"
       queryParams:
         type: object
         additionalProperties:
           type: string
-        description: "Query parameters, added to any already in the URL"
-      username:
-        type: string
-        description: "Basic auth username. The password is the API key from apiKeyEnvVar, which this needs; apiKeyParam must be unset"
-      apiKeyEnvVar:
-        type: string
-        x-go-name: APIKeyEnvVar
-        description: "Name of an environment variable on the Outbound Connector that holds an API key. The name must start with HTTP_CONNECTOR_SECRET_. The value is read at call time and never enters history"
-      apiKeyParam:
-        type: string
-        x-go-name: APIKeyParam
-        description: "Query parameter to put the API key in. If empty, the key is sent in the Authorization header: as the basic auth password if username is set, else as a Bearer token"
+        description: "Query parameters, added to any already in the URL. HTTP_CONNECTOR_SECRET_<NAME> anywhere in a value is replaced with that environment variable on the Outbound Connector"
       body:
         type: string
-        description: "Request body"
+        description: "Request body, as text. Never searched for secret names"
     required:
       - url
     additionalProperties: false

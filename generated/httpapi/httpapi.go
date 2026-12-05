@@ -49,18 +49,7 @@ type RequestInput struct {
 	Headers *RequestInputHeaders `json:"headers,omitempty"`
 	// QueryParams corresponds to the "queryParams" JSON property.
 	QueryParams *RequestInputQueryParams `json:"queryParams,omitempty"`
-	// Username Basic auth username. The password is the API key from apiKeyEnvVar, which
-	// this needs; apiKeyParam must be unset
-	Username *string `json:"username,omitempty"`
-	// APIKeyEnvVar Name of an environment variable on the Outbound Connector that holds an
-	// API key. The name must start with HTTP_CONNECTOR_SECRET_. The value is read at call
-	// time and never enters history
-	APIKeyEnvVar *string `json:"apiKeyEnvVar,omitempty"`
-	// APIKeyParam Query parameter to put the API key in. If empty, the key is sent in the
-	// Authorization header: as the basic auth password if username is set, else as a
-	// Bearer token
-	APIKeyParam *string `json:"apiKeyParam,omitempty"`
-	// Body Request body
+	// Body Request body, as text. Never searched for secret names
 	Body *string `json:"body,omitempty"`
 }
 
@@ -105,7 +94,7 @@ func (m *RequestInput) UnmarshalJSON(data []byte) error {
 	var errs []Violation
 	for k := range all {
 		switch k {
-		case "url", "method", "headers", "queryParams", "username", "apiKeyEnvVar", "apiKeyParam", "body":
+		case "url", "method", "headers", "queryParams", "body":
 		default:
 			errs = append(errs, Violation{memberPath(k), "unknown field"})
 		}
@@ -151,15 +140,6 @@ func (m *RequestInput) UnmarshalJSON(data []byte) error {
 			m.QueryParams = &tmp
 		}
 	}
-	if v, ok := parseStringField(get("username"), "username", false, false, &errs); ok {
-		m.Username = &v
-	}
-	if v, ok := parseStringField(get("apiKeyEnvVar"), "apiKeyEnvVar", false, false, &errs); ok {
-		m.APIKeyEnvVar = &v
-	}
-	if v, ok := parseStringField(get("apiKeyParam"), "apiKeyParam", false, false, &errs); ok {
-		m.APIKeyParam = &v
-	}
 	if v, ok := parseStringField(get("body"), "body", false, false, &errs); ok {
 		m.Body = &v
 	}
@@ -185,15 +165,6 @@ func (m RequestInput) MarshalJSON() ([]byte, error) {
 	if m.QueryParams != nil {
 		marshalField(out, "queryParams", *m.QueryParams, &errs)
 	}
-	if m.Username != nil {
-		marshalField(out, "username", *m.Username, &errs)
-	}
-	if m.APIKeyEnvVar != nil {
-		marshalField(out, "apiKeyEnvVar", *m.APIKeyEnvVar, &errs)
-	}
-	if m.APIKeyParam != nil {
-		marshalField(out, "apiKeyParam", *m.APIKeyParam, &errs)
-	}
 	if m.Body != nil {
 		marshalField(out, "body", *m.Body, &errs)
 	}
@@ -203,8 +174,11 @@ func (m RequestInput) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// RequestInputHeaders Request headers. A value that starts with HTTP_CONNECTOR_SECRET_
-// names an environment variable on the Outbound Connector, whose value is sent instead
+// RequestInputHeaders Request headers. HTTP_CONNECTOR_SECRET_<NAME> anywhere in a value
+// is replaced with that environment variable on the Outbound Connector, which holds
+// only the key. An Authorization value that is only the name is sent as Bearer <key>;
+// Basic user:HTTP_CONNECTOR_SECRET_<NAME> (not base64) is sent as Basic
+// base64(user:<key>)
 type RequestInputHeaders struct {
 	// AdditionalProperties holds every member of this map-shaped object.
 	AdditionalProperties map[string]string
@@ -254,7 +228,9 @@ func (m RequestInputHeaders) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// RequestInputQueryParams Query parameters, added to any already in the URL
+// RequestInputQueryParams Query parameters, added to any already in the URL.
+// HTTP_CONNECTOR_SECRET_<NAME> anywhere in a value is replaced with that environment
+// variable on the Outbound Connector
 type RequestInputQueryParams struct {
 	// AdditionalProperties holds every member of this map-shaped object.
 	AdditionalProperties map[string]string

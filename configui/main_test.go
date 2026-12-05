@@ -15,9 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/nexus-connector-http/httpconnector"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/configui"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 	ct "github.com/temporalio/nexus-connector-http/nexus-connector-shared/test/configuitest"
-	"github.com/temporalio/nexus-connector-http/setup"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/sdk/client"
@@ -70,7 +70,7 @@ func TestSettings_JSON(t *testing.T) {
 		}
 	}
 	var want []string
-	for _, v := range setup.Outbound.Variables() {
+	for _, v := range outbound.Variables() {
 		want = append(want, v.Name)
 	}
 	require.Equal(t, want, names, "every variable in the settings list, in its order")
@@ -105,7 +105,7 @@ func TestSettings_JSON(t *testing.T) {
 		"HTTP_PROXY":  {Set: true, From: "http_proxy", Value: "plain:****@proxy2.example:3128"},
 		"NO_PROXY":    {},
 	}, page.External)
-	network := p.Sections[len(p.Sections)-1]
+	network := p.Sections[len(p.Sections)-2] // the Temporal section, nexushost's, is last
 	require.Equal(t, "Network", network.Title)
 	require.Equal(t, "Go's HTTP client and gRPC", network.Variables[0].External)
 	require.Equal(t, []string{"https_proxy"}, network.Variables[0].Aliases)
@@ -148,7 +148,7 @@ func TestTest_ReportsEverySettingsProblemAsStartupDoes(t *testing.T) {
 	_, resp := ct.PostTest(t, configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs), configui.TestRequest{Program: "outbound", Values: values})
 	require.False(t, resp.OK)
 
-	_, startupErr := setup.Outbound.Load(settings.Map(values))
+	_, startupErr := outbound.Load(settings.Map(values))
 	require.Error(t, startupErr)
 	require.Equal(t, strings.Split(startupErr.Error(), "\n"), ct.CheckTitled(t, resp, "Settings").Problems)
 	require.Len(t, ct.CheckTitled(t, resp, "Settings").Problems, 5)
@@ -182,7 +182,7 @@ func TestTest_SendsARequestWithPageValuesAndNeverReturnsSecrets(t *testing.T) {
 		Program: "outbound",
 		Values: map[string]string{
 			httpconnector.AllowedDomainsEnvVar:             "127.0.0.1",
-			httpconnector.TaskQueueEnvVar:                  "nexus-connector-http",
+			nexushost.TaskQueueEnvVar:                      "nexus-connector-http",
 			httpconnector.SecretEnvPrefix + "KEPT_DOMAINS": "127.0.0.1",
 			stripe:             "typed_s3cret",
 			stripeDomains:      "127.0.0.1",
@@ -219,7 +219,7 @@ func TestTest_ConnectorProblems(t *testing.T) {
 		Program: "outbound",
 		Values: map[string]string{
 			httpconnector.AllowedDomainsEnvVar: "example.com",
-			httpconnector.TaskQueueEnvVar:      "nexus-connector-http",
+			nexushost.TaskQueueEnvVar:          "nexus-connector-http",
 			stripe:                             "sk",
 			stripeDomains:                      "api.stripe.com, api.example.com",
 			"TEMPORAL_ADDRESS":                 "127.0.0.1:1",
@@ -257,7 +257,7 @@ func TestTest_Temporal(t *testing.T) {
 	h := configui.NewServer(pageTitle, base, programs)
 	req := configui.TestRequest{Program: "outbound", Values: map[string]string{
 		httpconnector.AllowedDomainsEnvVar: "example.com",
-		httpconnector.TaskQueueEnvVar:      "nexus-connector-http",
+		nexushost.TaskQueueEnvVar:          "nexus-connector-http",
 		"TEMPORAL_ADDRESS":                 server.FrontendHostPort(),
 		"TEMPORAL_NAMESPACE":               "connectors",
 		"TEMPORAL_CONFIG_FILE":             base["TEMPORAL_CONFIG_FILE"], // as the page sends every variable it shows

@@ -26,7 +26,7 @@ for another, following the principle of least privilege.
 
 **Durable HTTP calls, ready to use.** The HTTP connector makes HTTP requests for your workflows.
 It runs as one program, the Outbound Connector, which runs as a Nexus operation and makes HTTP
-requests: it sends requests **out** of Temporal to the APIs you call. A workflow describes a request (URL, method, headers, body, and which API key to use)
+requests: it sends requests **out** of Temporal to the APIs you call. A workflow describes a request (URL, method, headers, body, and which API key to use, by name)
 and calls the Outbound Connector's one operation, `HTTPService.request`. The Outbound Connector
 sends the request, retries it when retrying can help, and returns the response or the final error.
 Each call runs as a standalone activity with the Outbound Connector's own retries.
@@ -93,15 +93,16 @@ Every workflow that calls an HTTP API needs the same handful of things done righ
 tends to write them again:
 
 - **Deciding what to retry.** A 503 or a network error is worth retrying; a 404 is not. The
-  Outbound Connector sorts every status into a [typed error](docs/errors.md) and retries only what can
-  succeed.
+  Outbound Connector sorts every status into [retryable or not](docs/errors.md), using Temporal's own
+  error classification, and retries only what can succeed.
 - **Backing off from rate limits.** After a 429, the Outbound Connector holds back every request to that
   endpoint and key for a window, instead of each caller hammering it.
 - **Timeouts.** Each attempt has a timeout, and retries stop just
   before the caller's own deadline, so the caller gets the real last error rather than a bare
   timeout.
 - **Keeping API keys out of workflow history.** Requests name an environment variable on the
-  Outbound Connector; the key is read at send time and redacted from responses and error messages.
+  Outbound Connector in a header or query parameter; the Outbound Connector puts the key in its
+  place at send time and redacts it from responses and error messages.
   Don't put a credential in the request itself (`url`, `headers`, `queryParams` or `body`): it is
   stored in workflow history as plain text, unless payloads are
   [encrypted](docs/encryption.md), and isn't redacted.
@@ -135,13 +136,18 @@ the Outbound Connector, and access is granted per endpoint. The trade-off is a N
 request.
 
 **How do I set the `Authorization` header on outgoing requests?**
-Export the key on the Outbound Connector in a variable named `HTTP_CONNECTOR_SECRET_<NAME>`, with
-`HTTP_CONNECTOR_SECRET_<NAME>_DOMAINS` listing the hosts it may be sent to, and name that variable
-in the request's `apiKeyEnvVar`. The Outbound Connector sends it as a `Bearer` token, or as
-the basic auth password when the request has a `username`. For any other scheme, put the whole
-header value (such as `Basic <base64>`) in the variable and set the request's `Authorization`
-header to the variable's name. The key never enters the request or workflow history. See
+Export only the key on the Outbound Connector in a variable named `HTTP_CONNECTOR_SECRET_<NAME>`,
+with `HTTP_CONNECTOR_SECRET_<NAME>_DOMAINS` listing the hosts it may be sent to, and put the
+variable's name where the key goes: `"Authorization": "HTTP_CONNECTOR_SECRET_<NAME>"` is sent as
+`Bearer <key>`, `"Bearer HTTP_CONNECTOR_SECRET_<NAME>"` or any other scheme has the key put in place,
+and `"Basic user:HTTP_CONNECTOR_SECRET_<NAME>"` is sent as basic auth. The same works in any header
+or query parameter. The key never enters the request or workflow history. See
 [API keys and secrets](docs/usage.md#api-keys-and-secrets).
+
+**Can I use it as an ordinary `http.Client`?**
+From Go, yes: `httpclient.ForWorkflow(ctx)`, `ForActivity(ctx)` and `New(client, endpoint)` each
+return an `*http.Client` that sends every request through the Outbound Connector, so a vendor SDK
+works unchanged. See [Calling it with the plugin](docs/calling-with-plugin.md).
 
 **Can I generate strongly typed clients for this Outbound Connector?**
 Yes. The Outbound Connector's operations are defined in a contract file, `http.nexusrpc.yaml`, and a tool
@@ -170,11 +176,15 @@ process. Your own workers use the same codec. The HTTP API gets the request decr
   environment variables in a form, run `make configui` and open <http://localhost:8090>: its
   **Test** checks every variable as the Outbound Connector does at startup, the connection to Temporal and the
   Nexus endpoint, and can send a test request (see [Setup page](docs/setup.md#setup-page)).
-- [Usage](docs/usage.md): calling the Outbound Connector from a workflow, every request option, API keys and
-  secrets, and allowed domains.
+- [Calling it with the plugin](docs/calling-with-plugin.md): from Go workflows and activities,
+  with the calling plugin (`httpcaller`), and the drop-in `http.Client` (`httpclient`) for
+  workflows, activities and any Go program; encryption.
+- [Calling it through Nexus directly](docs/calling-nexus.md): from any workflow, in Go or
+  another language, with a Nexus client on the endpoint.
+- [Usage](docs/usage.md): every request option, API keys and secrets, redirects, and allowed domains.
 - [Typed clients](docs/clients.md): the contract, and generating clients for Go, Python, TypeScript,
   and Java.
-- [Errors, timeouts, and rate limiting](docs/errors.md): error types, reading error details,
+- [Errors, timeouts, and rate limiting](docs/errors.md): telling failures apart, reading error details,
   timeouts, rate limiting, and known limitations.
 - [Testing](docs/testing.md): running the test workflow and the test suites.
 - [Encryption](docs/encryption.md): encrypting every payload so data reaches Temporal only

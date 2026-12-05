@@ -36,6 +36,16 @@ func anySecretHost(a *HTTPActivities) *HTTPActivities {
 	return a
 }
 
+// headers is a request's headers.
+func headers(kv map[string]string) *httpapi.RequestInputHeaders {
+	return &httpapi.RequestInputHeaders{AdditionalProperties: kv}
+}
+
+// query is a request's query parameters, one name and value.
+func query(name, v string) *httpapi.RequestInputQueryParams {
+	return &httpapi.RequestInputQueryParams{AdditionalProperties: map[string]string{name: v}}
+}
+
 // testWindow is the rate-limit window the tests use, independent of the environment.
 const testWindow = 2 * time.Minute
 
@@ -57,7 +67,7 @@ func TestNew_ReadsSecretsFromItsEnv(t *testing.T) {
 	env := settings.Map{SecretEnvPrefix + "PAGE": "from_the_env"}
 	a := New(Config{AttemptTimeout: DefaultAttemptTimeout, SecretDomains: map[string][]string{SecretEnvPrefix + "PAGE": nil}}, env)
 
-	req := httpapi.RequestInput{URL: "https://api.example.com", APIKeyEnvVar: new(SecretEnvPrefix + "PAGE")}
+	req := httpapi.RequestInput{URL: "https://api.example.com", Headers: headers(map[string]string{"Authorization": SecretEnvPrefix + "PAGE"})}
 	httpReq, err := build(t.Context(), a.env, req)
 	require.NoError(t, err)
 	require.Equal(t, "Bearer from_the_env", httpReq.Header.Get("Authorization"))
@@ -375,7 +385,7 @@ func TestRequest_BadCertificateIsNonRetryable(t *testing.T) {
 // A request that can't be made fails with a non-retryable error, without being sent.
 func TestRequest_InvalidRequestIsNotSent(t *testing.T) {
 	srv, hits := countingServer(t, 200, "")
-	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL, APIKeyParam: new("key")})
+	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL, QueryParams: query("key", SecretEnvPrefix+"UNSET")})
 	ae := appErr(t, err)
 	requireKind(t, kindFinal, ae)
 	require.True(t, ae.NonRetryable())
@@ -399,7 +409,7 @@ func TestRequest_GateBlocksWhenCached(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
 	srv, hits := countingServer(t, 200, "")
 	a := anySecretHost(newWithWindow(testWindow))
-	req := httpapi.RequestInput{URL: srv.URL, Username: new("bob"), APIKeyEnvVar: new(testSecretVar)}
+	req := httpapi.RequestInput{URL: srv.URL, Headers: headers(map[string]string{"Authorization": "Basic bob:" + testSecretVar})}
 	a.lim.mark(RateLimitKey(req), time.Now().Add(-20*time.Second), a.lim.ttl) // 20s of the window gone
 
 	_, err := runRequest(t, a, req)
@@ -501,44 +511,47 @@ func TestRequest_SuccessClearsKey(t *testing.T) {
 	require.Positive(t, a.lim.remaining("other", time.Now()))
 }
 
-// A 429 limits only its own URL and caller: the same URL with another username or an API key, and
-// the same username on another URL, still go out, and their successes don't reopen the limited key.
+// A 429 limits only its own URL and caller: the same URL with another secret or none, and the same
+// secret on another URL, still go out, and their successes don't reopen the limited key.
 func TestRequest_429LimitsOnlyItsOwnKey(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
+	t.Setenv(SecretEnvPrefix+"OTHER", "0th3r")
 	var mu sync.Mutex
-	hits := map[string]int{} // "user path" -> requests received
+	hits := map[string]int{} // "Authorization path" -> requests received
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, _, _ := r.BasicAuth()
+		auth := r.Header.Get("Authorization")
 		mu.Lock()
-		hits[user+" "+r.URL.Path]++
+		hits[auth+" "+r.URL.Path]++
 		mu.Unlock()
-		if user == "bob" && r.URL.Path == "/a" {
+		if auth == "Bearer s3cr3t" && r.URL.Path == "/a" {
 			w.WriteHeader(http.StatusTooManyRequests)
 		}
 	}))
 	defer srv.Close()
 	a := anySecretHost(newWithWindow(testWindow))
-	bobOnA := httpapi.RequestInput{URL: srv.URL + "/a", Username: new("bob"), APIKeyEnvVar: new(testSecretVar)}
+	withKey := func(path, name string) httpapi.RequestInput {
+		return httpapi.RequestInput{URL: srv.URL + path, Headers: headers(map[string]string{"Authorization": name})}
+	}
+	limited := withKey("/a", testSecretVar)
 
-	_, err := runRequest(t, a, bobOnA)
+	_, err := runRequest(t, a, limited)
 	requireKind(t, kindRateLimited, appErr(t, err))
 
 	for name, req := range map[string]httpapi.RequestInput{
-		"another user, same URL":   {URL: srv.URL + "/a", Username: new("alice"), APIKeyEnvVar: new(testSecretVar)},
-		"an API key, same URL":     {URL: srv.URL + "/a", APIKeyEnvVar: new(testSecretVar)},
-		"same user, another URL":   {URL: srv.URL + "/b", Username: new("bob"), APIKeyEnvVar: new(testSecretVar)},
+		"another secret, same URL": withKey("/a", SecretEnvPrefix+"OTHER"),
+		"same secret, another URL": withKey("/b", testSecretVar),
 		"no credentials, same URL": {URL: srv.URL + "/a"},
 	} {
 		_, err := runRequest(t, a, req)
 		require.NoError(t, err, name)
 	}
 
-	_, err = runRequest(t, a, bobOnA)
+	_, err = runRequest(t, a, limited)
 	requireKind(t, kindRateLimited, appErr(t, err))
 	mu.Lock()
 	defer mu.Unlock()
-	require.Equal(t, 1, hits["bob /a"], "the limited key must not be sent again")
-	require.Equal(t, map[string]int{"bob /a": 1, "alice /a": 1, " /a": 2, "bob /b": 1}, hits)
+	require.Equal(t, map[string]int{"Bearer s3cr3t /a": 1, "Bearer 0th3r /a": 1, " /a": 1, "Bearer s3cr3t /b": 1}, hits,
+		"the limited key must not be sent again")
 }
 
 // Retryable errors leave the next attempt's delay to the retry policy; rate-limited errors set it
@@ -631,23 +644,32 @@ func TestApplyStatus_RemappedNonRetryable(t *testing.T) {
 	require.True(t, ae.NonRetryable())
 }
 
+// The rate-limit key is the URL plus the secret variables the request names, by name, sorted, once
+// each, wherever they are, after the user for plain basic auth; else anon.
 func TestRateLimitKey(t *testing.T) {
-	require.Equal(t, "https://x.test|bob", RateLimitKey(httpapi.RequestInput{URL: "https://x.test", Username: new("bob"), APIKeyEnvVar: new(testSecretVar)}))
-	require.Equal(t, "https://x.test|"+testSecretVar, RateLimitKey(httpapi.RequestInput{URL: "https://x.test", APIKeyEnvVar: new(testSecretVar)}))
 	require.Equal(t, "https://x.test|anon", RateLimitKey(httpapi.RequestInput{URL: "https://x.test"}))
-	authVar := httpapi.RequestInput{URL: "https://x.test", Headers: &httpapi.RequestInputHeaders{
-		AdditionalProperties: map[string]string{"authorization": testSecretVar},
-	}}
-	require.Equal(t, "https://x.test|"+testSecretVar, RateLimitKey(authVar))
-	authVar.APIKeyEnvVar = new(SecretEnvPrefix + "OTHER")
-	require.Equal(t, "https://x.test|"+SecretEnvPrefix+"OTHER", RateLimitKey(authVar))
+	require.Equal(t, "https://x.test|bob@"+testSecretVar, RateLimitKey(httpapi.RequestInput{
+		URL: "https://x.test", Headers: headers(map[string]string{"authorization": "Basic bob:" + testSecretVar}),
+	}))
+	require.Equal(t, "https://x.test|"+testSecretVar, RateLimitKey(httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", testSecretVar)}))
+	require.Equal(t, "https://x.test|"+SecretEnvPrefix+"OTHER,"+testSecretVar, RateLimitKey(httpapi.RequestInput{
+		URL:         "https://x.test",
+		Headers:     headers(map[string]string{"Authorization": testSecretVar, "X-Key": testSecretVar}),
+		QueryParams: query("key", SecretEnvPrefix+"OTHER"),
+	}))
+	alice := RateLimitKey(httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"Authorization": "Basic alice:" + testSecretVar})})
+	bob := RateLimitKey(httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"Authorization": "Basic bob:" + testSecretVar})})
+	require.NotEqual(t, alice, bob, "basic auth users of one secret are different callers")
+	require.NotContains(t, alice, "s3cr3t")
+	require.Equal(t, "https://x.test?key="+testSecretVar+"|anon", RateLimitKey(httpapi.RequestInput{URL: "https://x.test?key=" + testSecretVar, Body: new(testSecretVar)}),
+		"the URL and body are never searched")
 }
 
-// An Authorization header whose value is a secret variable's name is sent as that variable's
-// value, whatever the header key's case. Any other Authorization value is sent as it is. The
-// value never appears in the error message.
+// An Authorization header that is only a secret variable's name is sent as "Bearer <value>",
+// whatever the header key's case; a name after another scheme is replaced in place; any other
+// Authorization value is sent as it is. The value never appears in the error message.
 func TestRequest_AuthorizationFromEnvVar(t *testing.T) {
-	t.Setenv(testSecretVar, "Bearer s3cr3t")
+	t.Setenv(testSecretVar, "s3cr3t")
 	got := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got <- r.Header.Get("Authorization")
@@ -656,21 +678,24 @@ func TestRequest_AuthorizationFromEnvVar(t *testing.T) {
 	defer srv.Close()
 
 	for header, want := range map[string]string{
-		testSecretVar:    "Bearer s3cr3t",
-		"Bearer literal": "Bearer literal",
+		testSecretVar:             "Bearer s3cr3t",
+		"Bearer " + testSecretVar: "Bearer s3cr3t",
+		"Token " + testSecretVar:  "Token s3cr3t",
+		"Bearer literal":          "Bearer literal",
 	} {
 		_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
 			URL:     srv.URL,
-			Headers: &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{"authorization": header}},
+			Headers: headers(map[string]string{"authorization": header}),
 		})
-		require.Equal(t, want, <-got)
+		require.Equal(t, want, <-got, header)
 		ae := appErr(t, err)
 		requireKind(t, kindFinal, ae)
 		require.NotContains(t, ae.Error(), "s3cr3t")
 	}
 }
 
-// The API key goes in the named query parameter. It never appears in the error message.
+// A secret name in a query parameter is replaced with the key. It never appears in the error
+// message.
 func TestRequest_APIKeyAsQueryParam(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
 	got := make(chan string, 1)
@@ -681,9 +706,8 @@ func TestRequest_APIKeyAsQueryParam(t *testing.T) {
 	defer srv.Close()
 
 	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
-		URL:          srv.URL,
-		APIKeyEnvVar: new(testSecretVar),
-		APIKeyParam:  new("key"),
+		URL:         srv.URL,
+		QueryParams: query("key", testSecretVar),
 	})
 	require.Equal(t, "s3cr3t", <-got)
 	ae := appErr(t, err)
@@ -699,9 +723,8 @@ func TestRequest_NetworkErrorHidesAPIKey(t *testing.T) {
 	srv.Close()
 
 	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
-		URL:          srv.URL,
-		APIKeyEnvVar: new(testSecretVar),
-		APIKeyParam:  new("key"),
+		URL:         srv.URL,
+		QueryParams: query("key", testSecretVar),
 	})
 	ae := appErr(t, err)
 	requireKind(t, kindRetry, ae)
@@ -720,9 +743,8 @@ func TestRequest_RedirectErrorHidesAPIKey(t *testing.T) {
 	defer srv.Close()
 
 	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
-		URL:          srv.URL,
-		APIKeyEnvVar: new(testSecretVar),
-		APIKeyParam:  new("key"),
+		URL:         srv.URL,
+		QueryParams: query("key", testSecretVar),
 	})
 	ae := appErr(t, err)
 	requireKind(t, kindRetry, ae)
@@ -745,7 +767,7 @@ func trustTLS(t *testing.T, srv *httptest.Server) {
 // A redirect from https to http isn't followed, so nothing goes to the http server, credentials
 // included. The redirect itself fails, not retried, with its response.
 func TestRequest_NoRedirectFromHTTPSToHTTP(t *testing.T) {
-	t.Setenv(testSecretVar, "Bearer s3cr3t")
+	t.Setenv(testSecretVar, "s3cr3t")
 	plain, hits := countingServer(t, 200, "")
 	srv := httptest.NewTLSServer(http.RedirectHandler(plain.URL, http.StatusFound))
 	defer srv.Close()
@@ -784,9 +806,8 @@ func TestRequest_RedactsEchoedSecrets(t *testing.T) {
 	defer srv.Close()
 
 	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
-		URL:          srv.URL,
-		APIKeyEnvVar: new(testSecretVar),
-		APIKeyParam:  new("key"),
+		URL:         srv.URL,
+		QueryParams: query("key", testSecretVar),
 	})
 	ae := appErr(t, err)
 	var out httpapi.RequestOutput
@@ -795,10 +816,9 @@ func TestRequest_RedactsEchoedSecrets(t *testing.T) {
 	require.Equal(t, []string{"[REDACTED]"}, out.Headers.AdditionalProperties["X-Echo"])
 }
 
-// The redacted value of an Authorization variable includes its credentials without the scheme,
-// which an endpoint can echo alone.
+// A secret filled into the middle of a header value is redacted where the endpoint echoes it alone.
 func TestRequest_RedactsAuthorizationCredentials(t *testing.T) {
-	t.Setenv(testSecretVar, "Bearer s3cr3t")
+	t.Setenv(testSecretVar, "s3cr3t")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "token "+strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	}))
@@ -806,7 +826,7 @@ func TestRequest_RedactsAuthorizationCredentials(t *testing.T) {
 
 	out, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
 		URL:     srv.URL,
-		Headers: &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{"Authorization": testSecretVar}},
+		Headers: headers(map[string]string{"Authorization": "Bearer " + testSecretVar}),
 	})
 	require.NoError(t, err)
 	require.Equal(t, "token [REDACTED]", out.Body)
@@ -822,9 +842,8 @@ func TestRequest_RedirectErrorHidesQuotedAPIKey(t *testing.T) {
 	defer srv.Close()
 
 	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
-		URL:          srv.URL,
-		APIKeyEnvVar: new(testSecretVar),
-		APIKeyParam:  new("key"),
+		URL:         srv.URL,
+		QueryParams: query("key", testSecretVar),
 	})
 	msg := appErr(t, err).Error()
 	require.Contains(t, msg, "failed to parse Location header")
@@ -869,22 +888,48 @@ func TestRequest_ResponseSizeLimit(t *testing.T) {
 	}
 }
 
-// With no apiKeyParam, the API key goes in an Authorization Bearer header.
-func TestRequest_APIKeyAsBearerHeader(t *testing.T) {
+// A secret name in any header's value is replaced in place, wherever it is in the value.
+func TestRequest_SecretInPlaceInHeader(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
 	got := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got <- r.Header.Get("Authorization")
+		got <- r.Header.Get("X-Api-Key")
 	}))
 	defer srv.Close()
 
-	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new(testSecretVar)})
+	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
+		URL:     srv.URL,
+		Headers: headers(map[string]string{"X-Api-Key": "key=" + testSecretVar + "; v=1"}),
+	})
 	require.NoError(t, err)
-	require.Equal(t, "Bearer s3cr3t", <-got)
+	require.Equal(t, "key=s3cr3t; v=1", <-got)
 }
 
-// With a username, the API key is the basic auth password instead of a Bearer token. The key
-// never appears in the error message, and an echo of the encoded header is redacted.
+// The URL and the body are never searched for secret names: they are sent as they are, and the
+// secret isn't read.
+func TestRequest_URLAndBodyNotSearched(t *testing.T) {
+	t.Setenv(testSecretVar, "s3cr3t")
+	type seen struct{ query, body string }
+	got := make(chan seen, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- seen{r.URL.Query().Get("key"), string(b)}
+	}))
+	defer srv.Close()
+
+	// No secret may go anywhere (newWithWindow), so a secret found would fail the request.
+	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{
+		URL:    srv.URL + "?key=" + testSecretVar,
+		Method: new(httpapi.RequestInputMethodPost),
+		Body:   new(`{"key":"` + testSecretVar + `"}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, seen{testSecretVar, `{"key":"` + testSecretVar + `"}`}, <-got)
+}
+
+// "Basic user:NAME" in Authorization, not base64, is sent as basic auth with the secret as the
+// password, whatever the scheme's case. The key never appears in the error message, and an echo of
+// the encoded header is redacted. Credentials already encoded are sent as they are.
 func TestRequest_BasicAuth(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t")
 	type creds struct {
@@ -900,32 +945,57 @@ func TestRequest_BasicAuth(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
-		URL:          srv.URL,
-		Username:     new("bob"),
-		APIKeyEnvVar: new(testSecretVar),
+	for _, scheme := range []string{"Basic", "basic"} {
+		_, err := runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
+			URL:     srv.URL,
+			Headers: headers(map[string]string{"Authorization": scheme + " bob:" + testSecretVar}),
+		})
+		require.Equal(t, creds{"bob", "s3cr3t", true}, <-got)
+		ae := appErr(t, err)
+		require.NotContains(t, ae.Error(), "s3cr3t")
+		var out httpapi.RequestOutput
+		require.NoError(t, ae.Details(&out))
+		require.Equal(t, "Basic [REDACTED]", out.Body)
+	}
+
+	_, _ = runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{
+		URL:     srv.URL,
+		Headers: headers(map[string]string{"Authorization": "Basic Ym9iOnB3"}), // bob:pw
 	})
-	require.Equal(t, creds{"bob", "s3cr3t", true}, <-got)
-	ae := appErr(t, err)
-	require.NotContains(t, ae.Error(), "s3cr3t")
-	var out httpapi.RequestOutput
-	require.NoError(t, ae.Details(&out))
-	require.Equal(t, "Basic [REDACTED]", out.Body)
+	require.Equal(t, creds{"bob", "pw", true}, <-got)
+
+	// The key as the user with an empty password, Stripe-style, is encoded too.
+	_, _ = runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
+		URL:     srv.URL,
+		Headers: headers(map[string]string{"Authorization": "Basic " + testSecretVar + ":"}),
+	})
+	require.Equal(t, creds{"s3cr3t", "", true}, <-got)
+
+	// A secret that already holds the base64 credentials is put in place, not encoded again.
+	t.Setenv(SecretEnvPrefix+"ENCODED", "Ym9iOnB3") // bob:pw
+	_, _ = runRequest(t, anySecretHost(newWithWindow(testWindow)), httpapi.RequestInput{
+		URL:     srv.URL,
+		Headers: headers(map[string]string{"Authorization": "Basic " + SecretEnvPrefix + "ENCODED"}),
+	})
+	require.Equal(t, creds{"bob", "pw", true}, <-got)
 }
 
-// A variable without the prefix is refused, even when it is set, and the request isn't sent: a
-// caller must not be able to send any of the Outbound Connector's environment to a URL it chooses.
-func TestRequest_APIKeyEnvVarNeedsPrefix(t *testing.T) {
+// A name without the prefix is never a secret: it is sent as it is, even when a variable of that
+// name is set. A caller must not be able to send any of the Outbound Connector's environment to a
+// URL it chooses.
+func TestRequest_OnlyPrefixedNamesAreSecrets(t *testing.T) {
 	t.Setenv("TEMPORAL_API_KEY_FOR_TEST", "s3cr3t")
-	srv, hits := countingServer(t, 200, "")
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get("Authorization")
+	}))
+	defer srv.Close()
 
-	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new("TEMPORAL_API_KEY_FOR_TEST")})
-	ae := appErr(t, err)
-	requireKind(t, kindFinal, ae)
-	require.True(t, ae.NonRetryable())
-	require.Contains(t, ae.Error(), SecretEnvPrefix)
-	require.NotContains(t, ae.Error(), "s3cr3t")
-	require.Zero(t, hits.Load())
+	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{
+		URL: srv.URL, Headers: headers(map[string]string{"Authorization": "TEMPORAL_API_KEY_FOR_TEST"}),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "TEMPORAL_API_KEY_FOR_TEST", <-got)
 }
 
 // The contract limits method to a fixed set of upper-case names, so a request with any other
@@ -954,16 +1024,16 @@ func TestValidate(t *testing.T) {
 	}{
 		{"https", httpapi.RequestInput{URL: "https://x.test/a?b=c"}, ""},
 		{"http with method", httpapi.RequestInput{URL: "http://x.test", Method: new(httpapi.RequestInputMethodDelete)}, ""},
-		{"api key", httpapi.RequestInput{URL: "https://x.test", APIKeyEnvVar: new(testSecretVar), APIKeyParam: new("key")}, ""},
+		{"query key", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", testSecretVar)}, ""},
 		{"empty URL", httpapi.RequestInput{}, "scheme must be http or https"},
 		{"relative URL", httpapi.RequestInput{URL: "/path"}, "scheme must be http or https"},
 		{"other scheme", httpapi.RequestInput{URL: "ftp://x.test"}, "scheme must be http or https"},
 		{"no host", httpapi.RequestInput{URL: "https:///path"}, "no host"},
 		{"unparseable URL", httpapi.RequestInput{URL: "https://x.test/%zz"}, "invalid URL"},
 		{"bad method", httpapi.RequestInput{URL: "https://x.test", Method: new(httpapi.RequestInputMethod("BAD METHOD"))}, "can't build the request"},
-		{"key without prefix", httpapi.RequestInput{URL: "https://x.test", APIKeyEnvVar: new("HOME")}, "must start with " + SecretEnvPrefix},
-		{"key unset", httpapi.RequestInput{URL: "https://x.test", APIKeyEnvVar: new(SecretEnvPrefix + "UNSET")}, "unset or empty"},
-		{"key empty", httpapi.RequestInput{URL: "https://x.test", APIKeyEnvVar: new(SecretEnvPrefix + "EMPTY")}, "unset or empty"},
+		{"query key unset", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", SecretEnvPrefix+"UNSET")}, "unset or empty"},
+		{"query key empty", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", "k-"+SecretEnvPrefix+"EMPTY")}, "unset or empty"},
+		{"domains list as a key", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", testSecretVar+SecretDomainsSuffix)}, "isn't a secret"},
 		{"authorization from a variable", httpapi.RequestInput{URL: "https://x.test", Headers: &httpapi.RequestInputHeaders{
 			AdditionalProperties: map[string]string{"Authorization": testSecretVar},
 		}}, ""},
@@ -979,12 +1049,20 @@ func TestValidate(t *testing.T) {
 		{"authorization variable with a newline", httpapi.RequestInput{URL: "https://x.test", Headers: &httpapi.RequestInputHeaders{
 			AdditionalProperties: map[string]string{"Authorization": SecretEnvPrefix + "NEWLINE"},
 		}}, `header "Authorization" has an invalid value`},
-		{"username with a key", httpapi.RequestInput{URL: "https://x.test", Username: new("bob"), APIKeyEnvVar: new(testSecretVar)}, ""},
-		{"username without a key", httpapi.RequestInput{URL: "https://x.test", Username: new("bob")}, "username needs apiKeyEnvVar"},
-		{"username with a query key", httpapi.RequestInput{
-			URL: "https://x.test", Username: new("bob"), APIKeyEnvVar: new(testSecretVar), APIKeyParam: new("key"),
-		}, "username can't be used with apiKeyParam"},
-		{"param without key", httpapi.RequestInput{URL: "https://x.test", APIKeyParam: new("key")}, "apiKeyEnvVar is not"},
+		{"basic with a key", httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"Authorization": "Basic bob:" + testSecretVar})}, ""},
+		{"basic with an unset key", httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{
+			"Authorization": "Basic bob:" + SecretEnvPrefix + "UNSET",
+		})}, `"` + SecretEnvPrefix + `UNSET" is unset or empty`},
+		{"lower-case name in a query parameter", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", "http_connector_secret_test")},
+			`"http_connector_secret_test" isn't a secret name the Outbound Connector can fill in: write it as "HTTP_CONNECTOR_SECRET_TEST"`},
+		{"mixed-case name in a header", httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"X-Key": SecretEnvPrefix + "Test"})},
+			`"HTTP_CONNECTOR_SECRET_Test" isn't a secret name the Outbound Connector can fill in: write it as "HTTP_CONNECTOR_SECRET_TEST"`},
+		{"lower-case bare name in Authorization", httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"Authorization": "http_connector_secret_test"})},
+			`write it as "HTTP_CONNECTOR_SECRET_TEST"`},
+		{"lower-case name in basic auth", httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"Authorization": "Basic bob:Http_Connector_Secret_test"})},
+			`write it as "HTTP_CONNECTOR_SECRET_TEST"`},
+		{"prefix with no name", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", SecretEnvPrefix)},
+			`"HTTP_CONNECTOR_SECRET_" isn't a secret name the Outbound Connector can fill in`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := Validate(tc.req)
@@ -995,4 +1073,83 @@ func TestValidate(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+}
+
+// A response body that isn't valid UTF-8 can't be returned as the contract's string body: JSON
+// would replace its invalid bytes with U+FFFD. It fails, not retried, saying the server received
+// the request, with the status and headers but no body, as for a body over the size limit.
+func TestRequest_NonTextResponseBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte{'P', 'K', 0x03, 0x04, 0xff, 0xfe, 0x00, 0x80})
+	}))
+	defer srv.Close()
+
+	out, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL})
+	require.Error(t, err, "got a %q body instead", out.Body)
+	ae := appErr(t, err)
+	requireKind(t, kindFinal, ae)
+	require.True(t, ae.NonRetryable())
+	require.Equal(t, srv.URL+" received the request and answered with status 200, but the response body isn't text (UTF-8), "+
+		"so it can't be returned", ae.Message())
+	var detail httpapi.RequestOutput
+	require.NoError(t, ae.Details(&detail))
+	require.Equal(t, int64(200), detail.StatusCode)
+	require.Equal(t, []string{"application/octet-stream"}, detail.Headers.AdditionalProperties["Content-Type"])
+	require.Empty(t, detail.Body)
+}
+
+// A non-2xx response whose body isn't text keeps its status's result, so a 429 or 503 is still
+// retried, with the response but not its body.
+func TestRequest_NonTextErrorBodyKeepsItsStatus(t *testing.T) {
+	srv, _ := countingServer(t, http.StatusServiceUnavailable, string([]byte{0xff, 0xfe}))
+	_, err := runRequest(t, newWithWindow(testWindow), httpapi.RequestInput{URL: srv.URL})
+	ae := appErr(t, err)
+	requireKind(t, kindRetry, ae)
+	var detail httpapi.RequestOutput
+	require.NoError(t, ae.Details(&detail))
+	require.Equal(t, int64(503), detail.StatusCode)
+	require.Empty(t, detail.Body)
+}
+
+// captureLogger keeps every log line, for tests of what is logged.
+type captureLogger struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *captureLogger) log(msg string, keyvals ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = fmt.Fprintln(&l.b, append([]any{msg}, keyvals...)...)
+}
+func (l *captureLogger) Debug(msg string, keyvals ...any) { l.log(msg, keyvals...) }
+func (l *captureLogger) Info(msg string, keyvals ...any)  { l.log(msg, keyvals...) }
+func (l *captureLogger) Warn(msg string, keyvals ...any)  { l.log(msg, keyvals...) }
+func (l *captureLogger) Error(msg string, keyvals ...any) { l.log(msg, keyvals...) }
+
+func (l *captureLogger) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// The start of a body that isn't text is logged with secrets redacted, even one that crosses the
+// point where the log cuts it off: redacting after the cut would leave the secret's first part.
+func TestRequest_NonTextBodyLogRedactsSecretAcrossTheCut(t *testing.T) {
+	const key = "s3cr3t-0123456789abcdef"
+	t.Setenv(testSecretVar, key)
+	body := "\xff" + strings.Repeat("a", logBodyBytes-16-1) + key // the key starts 16 bytes before the cut
+	srv, _ := countingServer(t, http.StatusServiceUnavailable, body)
+
+	var ts testsuite.WorkflowTestSuite
+	logger := &captureLogger{}
+	ts.SetLogger(logger)
+	env := ts.NewTestActivityEnvironment()
+	a := anySecretHost(newWithWindow(testWindow))
+	env.RegisterActivity(a.Request)
+	_, err := env.ExecuteActivity(a.Request, httpapi.RequestInput{URL: srv.URL, Headers: headers(map[string]string{"X-Key": testSecretVar})})
+	require.Error(t, err)
+	require.Contains(t, logger.String(), "Response body isn't text")
+	require.NotContains(t, logger.String(), key[:8])
 }

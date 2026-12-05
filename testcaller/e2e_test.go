@@ -2,6 +2,8 @@ package testcaller_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,20 +17,24 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/nexus-connector-http/generated/httpapi"
 	"github.com/temporalio/nexus-connector-http/httpconnector"
+	"github.com/temporalio/nexus-connector-http/httpconnector/httpcaller"
+	"github.com/temporalio/nexus-connector-http/httpconnector/httpclient"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/temporalclient"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/test/codectest"
-	"github.com/temporalio/nexus-connector-http/setup"
 	"github.com/temporalio/nexus-connector-http/testcaller"
 	commonpb "go.temporal.io/api/common/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 )
 
 // The Outbound Connector's namespace and task queue in these tests. Neither has a default.
@@ -100,7 +106,7 @@ func TestEndToEnd(t *testing.T) {
 	})
 
 	// The server waits the retry policy's 5s before the second attempt.
-	t.Run("transient failure is retried after 5s", func(t *testing.T) {
+	t.Run("retryable failure is retried after 5s", func(t *testing.T) {
 		var mu sync.Mutex
 		var times []time.Time
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -203,7 +209,9 @@ func TestEndToEnd(t *testing.T) {
 			_, _ = io.WriteString(w, r.Header.Get("Authorization"))
 		}))
 		defer srv.Close()
-		resp, err := call(t, httpapi.RequestInput{URL: srv.URL, APIKeyEnvVar: new(httpconnector.SecretEnvPrefix + "LOCAL")})
+		resp, err := call(t, httpapi.RequestInput{URL: srv.URL, Headers: &httpapi.RequestInputHeaders{
+			AdditionalProperties: map[string]string{"Authorization": httpconnector.SecretEnvPrefix + "LOCAL"},
+		}})
 		require.NoError(t, err)
 		// The server got the key; the Outbound Connector redacts it where the server echoes it back.
 		require.Equal(t, "Bearer [REDACTED]", resp.Body)
@@ -225,6 +233,59 @@ func TestEndToEnd(t *testing.T) {
 		require.Contains(t, appErr.Message(), httpconnector.SecretEnvPrefix+`ELSEWHERE may not be sent to "127.0.0.1"`)
 		require.NotContains(t, appErr.Message(), "elsewh3re")
 		require.Zero(t, hits.Load(), "nothing sent")
+	})
+
+	// The response can't be returned as the contract's string body, so the call fails, not
+	// retried, saying the server received the request.
+	t.Run("non-text response fails, saying the request was received", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', 0xff, 0x00})
+		}))
+		defer srv.Close()
+
+		_, err := call(t, httpapi.RequestInput{URL: srv.URL})
+		var appErr *temporal.ApplicationError
+		require.ErrorAs(t, err, &appErr)
+		require.True(t, appErr.NonRetryable())
+		require.Contains(t, appErr.Message(), "received the request and answered with status 200, but the response body isn't text")
+		var out httpapi.RequestOutput
+		require.NoError(t, appErr.Details(&out))
+		require.Equal(t, int64(200), out.StatusCode)
+		require.Equal(t, []string{"image/png"}, out.Headers.AdditionalProperties["Content-Type"])
+		require.Empty(t, out.Body)
+		require.Equal(t, int32(1), hits.Load(), "not retried")
+	})
+
+	// The secrets rule end to end: a secret name in a header or query parameter is replaced with
+	// the key in place; Authorization that is only the name gets Bearer; Basic user:NAME is encoded.
+	t.Run("secrets are filled in place", func(t *testing.T) {
+		type seen struct{ auth, user, pass, key, query string }
+		got := make(chan seen, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, p, _ := r.BasicAuth()
+			got <- seen{r.Header.Get("Authorization"), u, p, r.Header.Get("X-Api-Key"), r.URL.Query().Get("key")}
+		}))
+		defer srv.Close()
+		local := httpconnector.SecretEnvPrefix + "LOCAL"
+
+		_, err := call(t, httpapi.RequestInput{
+			URL:         srv.URL,
+			Headers:     &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{"Authorization": local, "X-Api-Key": "k-" + local}},
+			QueryParams: &httpapi.RequestInputQueryParams{AdditionalProperties: map[string]string{"key": local}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, seen{auth: "Bearer l0cal", key: "k-l0cal", query: "l0cal"}, <-got)
+
+		_, err = call(t, httpapi.RequestInput{URL: srv.URL, Headers: &httpapi.RequestInputHeaders{
+			AdditionalProperties: map[string]string{"Authorization": "Basic bob:" + local},
+		}})
+		require.NoError(t, err)
+		s := <-got
+		require.Equal(t, "bob", s.user)
+		require.Equal(t, "l0cal", s.pass)
 	})
 
 	t.Run("domain not allowed fails when the operation starts", func(t *testing.T) {
@@ -271,6 +332,8 @@ func startDevServer(ctx context.Context, t *testing.T) *testsuite.DevServer {
 		ExtraArgs: []string{
 			"--namespace", testcaller.Namespace,
 			"--dynamic-config-value", "activity.enableCallbacks=true",
+			// For the drop-in client's activity and any-program forms (httpclient.ForActivity, New).
+			"--dynamic-config-value", "nexusoperation.enableStandalone=true",
 		},
 	})
 	require.NoError(t, err)
@@ -357,14 +420,14 @@ func TestEndToEnd_EncryptedRequest(t *testing.T) {
 	codectest.RequireEncrypted(t, completed.GetResult(), reply)
 
 	// So are the standalone activity's, whose ID comes from the Nexus request ID.
-	activity, err := server.Client().WorkflowService().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+	activityDesc, err := server.Client().WorkflowService().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
 		Namespace: connectorNamespace, ActivityId: "http-" + scheduled.GetRequestId(), IncludeInput: true, IncludeOutcome: true,
 	})
 	require.NoError(t, err)
-	require.Len(t, activity.GetInput().GetPayloads(), 1)
-	codectest.RequireEncrypted(t, activity.GetInput().GetPayloads()[0], body)
-	require.Len(t, activity.GetOutcome().GetResult().GetPayloads(), 1)
-	codectest.RequireEncrypted(t, activity.GetOutcome().GetResult().GetPayloads()[0], reply)
+	require.Len(t, activityDesc.GetInput().GetPayloads(), 1)
+	codectest.RequireEncrypted(t, activityDesc.GetInput().GetPayloads()[0], body)
+	require.Len(t, activityDesc.GetOutcome().GetResult().GetPayloads(), 1)
+	codectest.RequireEncrypted(t, activityDesc.GetOutcome().GetResult().GetPayloads()[0], reply)
 
 	// A failed request's error is ciphertext too: its details (status, headers, body) and its
 	// message, which names the URL. The caller, with the same codec, reads the message.
@@ -400,8 +463,173 @@ func TestEndToEnd_EncryptedRequest(t *testing.T) {
 // environment as the program configures itself.
 func registerConnector(t *testing.T, w worker.Registry) {
 	t.Helper()
-	t.Setenv(httpconnector.TaskQueueEnvVar, connectorTaskQueue)
-	vals, err := setup.Outbound.Load(settings.OS())
+	t.Setenv(nexushost.TaskQueueEnvVar, connectorTaskQueue)
+	vals, err := nexushost.Program(httpconnector.Connector{}).Load(settings.OS())
 	require.NoError(t, err)
-	httpconnector.Register(w, httpconnector.New(setup.Config(vals), settings.OS()))
+	inst, err := httpconnector.Connector{}.New(vals, settings.OS())
+	require.NoError(t, err)
+	inst.Register(w)
+}
+
+// TestEndToEnd_CallingForms calls the Outbound Connector each way a Go caller can: DemoWorkflow
+// with the calling plugin, the drop-in http.Client and Nexus directly (and replays its history);
+// the drop-in client from an activity, whose retry rejoins its first attempt's operations instead
+// of sending again; and the drop-in client from a plain Go program.
+func TestEndToEnd_CallingForms(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	server := startDevServer(ctx, t)
+
+	t.Setenv(httpconnector.AllowedDomainsEnvVar, "127.0.0.1")
+	t.Setenv(httpconnector.AttemptTimeoutEnvVar, "10")
+	connectorWorker := worker.New(server.Client(), connectorTaskQueue, worker.Options{})
+	registerConnector(t, connectorWorker)
+	require.NoError(t, connectorWorker.Start())
+	t.Cleanup(connectorWorker.Stop)
+
+	callerClient, err := client.Dial(client.Options{HostPort: server.FrontendHostPort(), Namespace: testcaller.Namespace})
+	require.NoError(t, err)
+	t.Cleanup(callerClient.Close)
+	callerWorker := worker.New(callerClient, testcaller.TaskQueue, worker.Options{
+		Plugins: []worker.Plugin{httpcaller.Plugin(testcaller.EndpointName)},
+	})
+	callerWorker.RegisterWorkflow(testcaller.DemoWorkflow)
+	callerWorker.RegisterWorkflow(fetchWorkflow)
+	callerWorker.RegisterActivity(fetchTwice)
+	require.NoError(t, callerWorker.Start())
+	t.Cleanup(callerWorker.Stop)
+
+	// counting answers "<path><via> #<n>", n counting the requests with that path and via query
+	// parameter, and 404 for /missing.
+	counting := func(t *testing.T) (*httptest.Server, func(key string) int) {
+		var mu sync.Mutex
+		hits := map[string]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.URL.Path + r.URL.Query().Get("via")
+			mu.Lock()
+			hits[key]++
+			n := hits[key]
+			mu.Unlock()
+			if r.URL.Path == "/missing" {
+				http.Error(w, "no such thing", http.StatusNotFound)
+				return
+			}
+			_, _ = fmt.Fprintf(w, "%s #%d", key, n)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, func(key string) int {
+			mu.Lock()
+			defer mu.Unlock()
+			return hits[key]
+		}
+	}
+
+	t.Run("a workflow calls three ways, and its history replays", func(t *testing.T) {
+		srv, hits := counting(t)
+		run, err := callerClient.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: testcaller.TaskQueue},
+			testcaller.DemoWorkflow, srv.URL+"/demo")
+		require.NoError(t, err)
+		var result testcaller.DemoResult
+		require.NoError(t, run.Get(ctx, &result))
+		require.Equal(t, testcaller.DemoResult{
+			Plugin: "200 OK: /demoplugin #1",
+			DropIn: "200 OK: /demodrop-in #1",
+			Direct: "200 OK: /demodirect #1",
+		}, result)
+		for _, via := range []string{"plugin", "drop-in", "direct"} {
+			require.Equal(t, 1, hits("/demo"+via), via)
+		}
+
+		// The recorded history replays without a nondeterminism error, so the drop-in client is
+		// replay-safe in workflow code.
+		history := &historypb.History{}
+		iter := callerClient.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, 0)
+		for iter.HasNext() {
+			event, err := iter.Next()
+			require.NoError(t, err)
+			history.Events = append(history.Events, event)
+		}
+		replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+			Plugins: []worker.Plugin{httpcaller.Plugin(testcaller.EndpointName)},
+		})
+		require.NoError(t, err)
+		replayer.RegisterWorkflow(testcaller.DemoWorkflow)
+		require.NoError(t, replayer.ReplayWorkflowHistory(nil, history))
+	})
+
+	t.Run("a retried activity rejoins its operations instead of sending again", func(t *testing.T) {
+		srv, hits := counting(t)
+		run, err := callerClient.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: testcaller.TaskQueue}, fetchWorkflow, srv.URL)
+		require.NoError(t, err)
+		var got []string
+		require.NoError(t, run.Get(ctx, &got))
+		// The second attempt got the first attempt's responses, and each request was sent once.
+		require.Equal(t, []string{"/first #1", "/second #1"}, got)
+		require.Equal(t, 1, hits("/first"))
+		require.Equal(t, 1, hits("/second"))
+	})
+
+	t.Run("any Go program", func(t *testing.T) {
+		srv, hits := counting(t)
+		hc := httpclient.New(callerClient, testcaller.EndpointName)
+		resp, err := hc.Get(srv.URL + "/plain")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "/plain #1", string(body))
+
+		// A final HTTP failure is a normal response, as with http.Client.
+		resp, err = hc.Get(srv.URL + "/missing")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNotFound, resp.StatusCode)
+		body, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "no such thing\n", string(body))
+		require.Equal(t, 1, hits("/missing"), "not retried")
+
+		// A failure with no response, here a host not allowed, is an error.
+		_, err = hc.Get("https://example.com/")
+		var appErr *temporal.ApplicationError
+		require.ErrorAs(t, err, &appErr)
+		require.Contains(t, appErr.Message(), "not on the Outbound Connector's list of allowed domains")
+	})
+}
+
+// fetchWorkflow runs fetchTwice, retrying it once it fails.
+func fetchWorkflow(ctx workflow.Context, url string) ([]string, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: time.Minute, // at least one Outbound Connector attempt (10s here) plus 10s
+		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second},
+	})
+	var got []string
+	err := workflow.ExecuteActivity(ctx, fetchTwice, url).Get(ctx, &got)
+	return got, err
+}
+
+// fetchTwice GETs url's /first and /second with the drop-in client, then fails its first attempt,
+// so the second makes the same requests.
+func fetchTwice(ctx context.Context, url string) ([]string, error) {
+	hc := httpclient.ForActivity(ctx)
+	var got []string
+	for _, path := range []string{"/first", "/second"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		got = append(got, string(body))
+	}
+	if activity.GetInfo(ctx).Attempt == 1 {
+		return nil, errors.New("the first attempt fails after its requests")
+	}
+	return got, nil
 }

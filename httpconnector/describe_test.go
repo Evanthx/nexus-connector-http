@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/temporalclient"
 )
@@ -48,20 +49,19 @@ func TestDescribe_NoSecretValues(t *testing.T) {
 	require.Contains(t, a.Describe(), "Secret HTTP_CONNECTOR_SECRET_DESCRIBE may be sent to: api.stripe.com")
 }
 
-// The startup report lists the settings, marking defaults, the Temporal connection, and what the
+// The startup report, as nexushost logs it, lists the settings, marking defaults, the Temporal connection, and what the
 // Outbound Connector will do, naming secrets but never their values.
 func TestReport(t *testing.T) {
 	env := settings.Map{
 		"TEMPORAL_CONFIG_FILE":                 filepath.Join(t.TempDir(), "none.toml"),
 		"TEMPORAL_NAMESPACE":                   "connectors",
-		TaskQueueEnvVar:                        "nexus-connector-http",
+		"NEXUS_TASK_QUEUE":                     "nexus-connector-http",
 		AllowedDomainsEnvVar:                   "api.stripe.com",
 		AttemptTimeoutEnvVar:                   "30",
 		"HTTP_CONNECTOR_SECRET_STRIPE":         "sk_live_never_logged",
 		"HTTP_CONNECTOR_SECRET_STRIPE_DOMAINS": "api.stripe.com",
 	}
 	a := New(Config{
-		TaskQueue:       "nexus-connector-http",
 		AllowedDomains:  []string{"api.stripe.com"},
 		AttemptTimeout:  30 * time.Second,
 		RateLimitWindow: 5 * time.Minute,
@@ -71,7 +71,7 @@ func TestReport(t *testing.T) {
 	opts, err := temporalclient.Options(env)
 	require.NoError(t, err)
 	require.Equal(t, `Outbound Connector configuration (values marked "default" come from variables that aren't set):
-  Outbound Connector
+  Nexus service
     NEXUS_TASK_QUEUE                        nexus-connector-http
   Allowed hosts
     HTTP_CONNECTOR_ALLOWED_DOMAINS          api.stripe.com
@@ -85,9 +85,10 @@ func TestReport(t *testing.T) {
     address                                 localhost:7233 (default)
     payload codec                           none: payloads go to Temporal as they are, unencrypted (set TEMPORAL_CODEC_ENDPOINT to encrypt them)
 What the Outbound Connector will do:
-  - Serve the HTTPService Nexus service, with the operation request, and run requests on the task queue "nexus-connector-http": point the Outbound Connector's Nexus endpoint at it.
+  - Take Nexus requests on the task queue "nexus-connector-http": point the Outbound Connector's Nexus endpoint at it.
+  - Serve the HTTPService Nexus service, with the operation request.
   - Run each call as a standalone activity, retried with this connector's policy until 10 seconds before the caller's Nexus operation times out, or HTTP_CONNECTOR_MAX_DURATION_MINUTES.
   - Only calls to these domains are allowed (HTTP_CONNECTOR_ALLOWED_DOMAINS): api.stripe.com
-  - Secret HTTP_CONNECTOR_SECRET_STRIPE may be sent to: api.stripe.com`, a.Report(opts))
-	require.NotContains(t, a.Report(opts), "sk_live_never_logged")
+  - Secret HTTP_CONNECTOR_SECRET_STRIPE may be sent to: api.stripe.com`, nexushost.Report(env, "nexus-connector-http", opts, a))
+	require.NotContains(t, nexushost.Report(env, "nexus-connector-http", opts, a), "sk_live_never_logged")
 }

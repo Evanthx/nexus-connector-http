@@ -7,33 +7,29 @@ import (
 	"strings"
 
 	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/report"
-	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/temporalclient"
-	"go.temporal.io/sdk/client"
+	"github.com/temporalio/nexus-connector-http/nexus-connector-shared/settings"
 )
 
-// Report is the Outbound Connector's configuration and what it will do with it, for the log when
-// it starts: its settings, defaults marked, the Temporal connection (temporal, the client options
-// it connects with), then what it serves and Describe's lines. It names secret variables, never
-// their values.
-func (a *HTTPActivities) Report(temporal client.Options) string {
+// Report is the HTTP connector's settings, defaults marked, for the startup report, and what it
+// will do with them: what it serves, how each call runs, and Describe's lines. env is where the
+// settings were read from. The host adds the task queue and the Temporal connection. It names
+// secret variables, never their values.
+func (a *HTTPActivities) Report(env settings.Env) ([]report.Section, []string) {
 	domains := DisableAllowlist
 	if a.domains != nil {
 		domains = strings.Join(a.domains, ", ")
 	}
 	sections := []report.Section{
-		{Title: "Outbound Connector", Settings: []report.Setting{{Name: TaskQueueEnvVar, Value: a.taskQueue}}},
 		{Title: "Allowed hosts", Settings: []report.Setting{{Name: AllowedDomainsEnvVar, Value: domains}}},
 		{Title: "Requests", Settings: []report.Setting{
-			report.Env(a.env, AllowRedirectsEnvVar, a.allowRedirects),
-			report.Env(a.env, AttemptTimeoutEnvVar, a.attemptTimeout),
-			report.Env(a.env, RateLimitMinutesEnvVar, a.lim.ttl),
-			report.Env(a.env, MaxDurationEnvVar, a.maxTotal),
+			report.Env(env, AllowRedirectsEnvVar, a.allowRedirects),
+			report.Env(env, AttemptTimeoutEnvVar, a.attemptTimeout),
+			report.Env(env, RateLimitMinutesEnvVar, a.lim.ttl),
+			report.Env(env, MaxDurationEnvVar, a.maxTotal),
 		}},
-		temporalclient.Section(a.env, temporal),
 	}
-	behavior := append([]string{fmt.Sprintf("Serve the HTTPService Nexus service, with the operation request, and run requests on "+
-		"the task queue %q: point the Outbound Connector's Nexus endpoint at it.", a.taskQueue), activityLine}, a.Describe()...)
-	return report.Format("Outbound Connector", sections, behavior)
+	behavior := append([]string{"Serve the HTTPService Nexus service, with the operation request.", activityLine}, a.Describe()...)
+	return sections, behavior
 }
 
 // Describe is the Outbound Connector's setup as lines to log at startup: the allowed domains, or that the

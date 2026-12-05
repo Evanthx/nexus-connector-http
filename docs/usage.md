@@ -1,62 +1,30 @@
 # Usage
 
-Calling the Outbound Connector from Go and other languages, the full options table, API keys and secrets, and allowed domains.
+The request's options, API keys and secrets, redirects, and allowed domains. To call the Outbound
+Connector:
 
-## Call from a Go workflow
+- [Calling it with the plugin](calling-with-plugin.md), from Go workflows and activities: the
+  calling plugin, `httpcaller.Request`, and the drop-in `http.Client` (`httpclient`) for workflows,
+  activities and any Go program.
+- [Calling it through Nexus directly](calling-nexus.md), from any language: a Nexus client
+  on the endpoint, typed clients, raw JSON.
 
-Use the generated types in `generated/httpapi`. [`testcaller/workflow.go`](../testcaller/workflow.go) is a complete working example.
-
-The input has a field for each part of an HTTP request (method, URL, headers, query parameters, body, credentials). Only `url` is required; every other field has a default. The output has each part of the response: status code and text, every header with all its values, and the body.
-
-```go
-c := workflow.NewNexusClient("http-endpoint", httpapi.HTTPService.ServiceName)
-
-req := httpapi.RequestInput{
-    URL:    "https://api.example.com/items",           // required
-    Method: new(httpapi.RequestInputMethodPost),   // optional; GET if unset
-    Headers: &httpapi.RequestInputHeaders{AdditionalProperties: map[string]string{
-        "Content-Type": "application/json",
-    }},
-    QueryParams: &httpapi.RequestInputQueryParams{AdditionalProperties: map[string]string{
-        "source": "workflow",
-    }},
-    Body:         new(`{"name":"widget"}`),               // optional
-    Username:     new("reporting-bot"),                   // optional; basic auth
-    APIKeyEnvVar: new("HTTP_CONNECTOR_SECRET_ITEMS"),     // optional
-    // APIKeyParam: new("api_key"),                       // optional; puts the key in the query instead
-}
-
-var resp httpapi.RequestOutput
-err := c.ExecuteOperation(ctx, httpapi.HTTPService.Request, req, workflow.NexusOperationOptions{
-    ScheduleToCloseTimeout: time.Hour, // the Outbound Connector retries until 10 seconds before this
-}).Get(ctx, &resp)
-// On success: resp.StatusCode, resp.Status, resp.Headers, resp.Body, resp.DurationMillis.
-// On failure: see docs/errors.md.
-```
-
-Always give the operation a timeout: the Outbound Connector retries until 10 seconds before it. See [Errors — timeouts](errors.md#timeouts).
-
-This sends `POST https://api.example.com/items?source=workflow` with the JSON body and basic auth: user `reporting-bot`, password the value of `HTTP_CONNECTOR_SECRET_ITEMS` read from the Outbound Connector's environment.
-
-## Call from another language
-
-Use a client generated for your language from the Outbound Connector's contract; see
-[Typed clients](clients.md). Or send the input as JSON from any Nexus client. The same request as
-JSON:
+A request as JSON, the same in every language:
 
 ```json
 {
   "url": "https://api.example.com/items",
   "method": "POST",
-  "headers": {"Content-Type": "application/json"},
+  "headers": {"Content-Type": "application/json", "Authorization": "HTTP_CONNECTOR_SECRET_ITEMS"},
   "queryParams": {"source": "workflow"},
-  "body": "{\"name\":\"widget\"}",
-  "username": "reporting-bot",
-  "apiKeyEnvVar": "HTTP_CONNECTOR_SECRET_ITEMS"
+  "body": "{\"name\":\"widget\"}"
 }
 ```
 
-`body` is a string, so a JSON body is a string with the JSON escaped inside it.
+This sends `POST https://api.example.com/items?source=workflow` with the JSON body and
+`Authorization: Bearer <key>`, the key being the value of `HTTP_CONNECTOR_SECRET_ITEMS` in the
+Outbound Connector's environment. `body` is a string, so a JSON body is a string with the JSON
+escaped inside it, and it must be text (UTF-8).
 
 ## Call over HTTP
 
@@ -82,68 +50,101 @@ Every field of `RequestInput`. A request with an unknown field or an unlisted me
 |---|---|---|---|
 | `url` | **Yes** | | Absolute `http` or `https` URL. |
 | `method` | No | `GET` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`, in upper case. |
-| `headers` | No | none | Request headers; names that differ only in case are one header, so a request with both is rejected. A value that starts with `HTTP_CONNECTOR_SECRET_` names an environment variable on the Outbound Connector; the Outbound Connector sends its value instead. See [API keys and secrets](#api-keys-and-secrets). |
-| `queryParams` | No | none | Query parameters, added to any already in the URL. |
-| `body` | No | none | Request body, as a string. |
-| `username` | No | none | Basic auth username. The password is the API key from `apiKeyEnvVar`. Needs `apiKeyEnvVar`; cannot be combined with `apiKeyParam`. |
-| `apiKeyEnvVar` | No | none | Name of an environment variable on the Outbound Connector that holds an API key. Must start with `HTTP_CONNECTOR_SECRET_`. |
-| `apiKeyParam` | No | none | Query parameter to put the API key in. If unset, the key goes in the `Authorization` header: as the basic auth password if `username` is set, otherwise as `Bearer <key>`. Needs `apiKeyEnvVar`. |
+| `headers` | No | none | Request headers; names that differ only in case are one header, so a request with both is rejected. `HTTP_CONNECTOR_SECRET_<NAME>` anywhere in a value is replaced with that variable's value on the Outbound Connector. See [API keys and secrets](#api-keys-and-secrets). |
+| `queryParams` | No | none | Query parameters, added to any already in the URL. `HTTP_CONNECTOR_SECRET_<NAME>` in a value is replaced, as in headers. |
+| `body` | No | none | Request body, as a string: text only. Never searched for secret names. |
 
-`RequestOutput` has `statusCode`, `status` (such as `200 OK`), `headers` (each name with a list of values), `body`, and `durationMillis`.
+`RequestOutput` has `statusCode`, `status` (such as `200 OK`), `headers` (each name with a list of values), `body`, and `durationMillis`. A `2xx` whose body isn't text (UTF-8) can't be returned as the string `body`, so it fails, not retried, saying the server received the request; see [Errors](errors.md).
 
 ## API keys and secrets
 
-API keys never enter the request input or workflow history. A request names an environment variable on the Outbound Connector (`apiKeyEnvVar`), and the Outbound Connector reads it at request time. `apiKeyParam` says where the key goes in the request: a named query parameter, or, if unset, the `Authorization` header. In the header it is the basic auth password when the request has a `username` (for APIs such as Twilio and Mailgun that pair an account name with a secret), and otherwise a `Bearer` token.
+API keys never enter the request or workflow history. **One rule:** in a header value or a query
+parameter value, `HTTP_CONNECTOR_SECRET_<NAME>` is replaced in place with that environment
+variable's value on the Outbound Connector. The variable holds **only the key**, such as
+`sk_live_...`, never a scheme. The name is `HTTP_CONNECTOR_SECRET_` followed by upper-case letters,
+digits and underscores.
 
-**Don't put a credential in the request itself.** A password, token or key written into `url` (including `https://user:pass@host` or a token in the path), a header's value, `queryParams` or `body` is sent as-is and stored in workflow history as plain text, unless payloads are [encrypted](encryption.md). The Outbound Connector redacts only secrets it reads from its own variables, so it won't hide these in responses or errors either. Use a `HTTP_CONNECTOR_SECRET_*` variable for every credential.
+**One convenience:** if `Authorization`'s whole value is the name, with no scheme, the Outbound
+Connector puts `Bearer ` in front.
 
-The variable's name must start with `HTTP_CONNECTOR_SECRET_`. Without that prefix, any caller could cause the Outbound Connector to forward any environment variable (such as its Temporal API key) to a URL the caller controls.
+| Where | Value in the request | Sent as |
+|---|---|---|
+| `headers["Authorization"]` | `HTTP_CONNECTOR_SECRET_X` | `Bearer <key>` |
+| `headers["Authorization"]` | `Bearer HTTP_CONNECTOR_SECRET_X` (or `Token …`, any scheme) | `Bearer <key>` |
+| `headers["Authorization"]` | `Basic user:HTTP_CONNECTOR_SECRET_X` or `Basic HTTP_CONNECTOR_SECRET_X:` (plain, not base64) | `Basic base64(user:<key>)` or `Basic base64(<key>:)` |
+| `headers["Authorization"]` | `Basic HTTP_CONNECTOR_SECRET_X`, no colon: the variable holds the base64 credentials | `Basic <key>` |
+| any other header | `HTTP_CONNECTOR_SECRET_X`, or `key=HTTP_CONNECTOR_SECRET_X` | `<key>`, or `key=<key>` |
+| `queryParams` | `HTTP_CONNECTOR_SECRET_X` | `<key>` |
 
-Every secret variable also needs a partner, the same name plus `_DOMAINS`, listing the hosts the secret may be sent to. Without one, the Outbound Connector doesn't start. It is a list like `HTTP_CONNECTOR_ALLOWED_DOMAINS`: comma-separated domains, each allowing itself and its subdomains, or IPv4 addresses, each allowing only itself. A request that would send a secret to any other host fails with `InvalidRequest` before anything is sent, so a caller can't send one API's key to another allowed host:
-
-```
-HTTP_CONNECTOR_SECRET_WEATHER may not be sent to "api.example.com": it isn't in HTTP_CONNECTOR_SECRET_WEATHER_DOMAINS
-```
+Header names match case-insensitively. `url` and `body` are never searched: a name there is sent
+as it is, since filling in a secret anywhere in content the caller controls could send it anywhere.
 
 For example, with this in the Outbound Connector's terminal:
 
 ```bash
-export HTTP_CONNECTOR_SECRET_WEATHER=...
+export HTTP_CONNECTOR_SECRET_WEATHER=...                  # only the key
 export HTTP_CONNECTOR_SECRET_WEATHER_DOMAINS=api.weatherapi.com
 ```
 
-a request can use it:
+a request can put the key in a query parameter:
 
 ```json
 {"url": "https://api.weatherapi.com/v1/forecast.json",
- "queryParams": {"q": "Seattle", "days": "3"},
- "apiKeyEnvVar": "HTTP_CONNECTOR_SECRET_WEATHER", "apiKeyParam": "key"}
+ "queryParams": {"q": "Seattle", "days": "3", "key": "HTTP_CONNECTOR_SECRET_WEATHER"}}
 ```
 
-Any header value can also reference a secret: if the whole value starts with `HTTP_CONNECTOR_SECRET_`, it is the name of a variable, and the Outbound Connector sends that variable's value as the header. The variable holds the entire header value, scheme included:
-
-```bash
-export HTTP_CONNECTOR_SECRET_ITEMS_AUTH='Bearer ...'
-export HTTP_CONNECTOR_SECRET_ITEMS_AUTH_DOMAINS=api.example.com
-```
+As a Bearer token:
 
 ```json
 {"url": "https://api.example.com/items",
- "headers": {"Authorization": "HTTP_CONNECTOR_SECRET_ITEMS_AUTH"}}
+ "headers": {"Authorization": "HTTP_CONNECTOR_SECRET_ITEMS"}}
 ```
 
-For an API that takes its key in its own header:
+In the API's own header:
 
 ```json
 {"url": "https://api.example.com/items",
  "headers": {"X-Api-Key": "HTTP_CONNECTOR_SECRET_ITEMS_KEY"}}
 ```
 
-For Stripe-style auth where the key is the username and the password is empty, put the whole encoded header in the variable:
+As the basic auth password, for APIs such as Twilio and Mailgun that pair an account name with a
+secret, or Stripe-style with the key as the user and an empty password (`Basic HTTP_CONNECTOR_SECRET_STRIPE:`):
 
-```bash
-export HTTP_CONNECTOR_SECRET_STRIPE_AUTH="Basic $(printf 'sk_live_...:' | base64)"
-export HTTP_CONNECTOR_SECRET_STRIPE_AUTH_DOMAINS=api.stripe.com
+```json
+{"url": "https://api.twilio.com/2010-04-01/Accounts.json",
+ "headers": {"Authorization": "Basic AC123:HTTP_CONNECTOR_SECRET_TWILIO"}}
+```
+
+**A variable that starts with `Bearer ` or `Basic `** (any letter case), **or looks like
+`<scheme> <key>`** (one word, a space, then text with no space, such as `token ghp_...`), stops the
+Outbound Connector at startup, naming the variable, never its value:
+
+```
+HTTP_CONNECTOR_SECRET_STRIPE starts with "Bearer ": it should hold only the key; the Outbound Connector adds the scheme
+HTTP_CONNECTOR_SECRET_GH looks like "<scheme> <key>": it should hold only the key; the Outbound Connector adds the scheme (Bearer for a bare name in Authorization)
+```
+
+That also catches a variable set up for earlier versions, which held the whole header: keep only
+the key in it, and put the scheme in the request, or let `Authorization` default to `Bearer`.
+
+**A variable whose name has anything but `A-Z`, `0-9` and `_` after `HTTP_CONNECTOR_SECRET_`**, such
+as `HTTP_CONNECTOR_SECRET_Stripe`, also stops the Outbound Connector at startup: a request matches
+only those characters, so it could never name that variable, and would match a shorter one instead.
+
+**Don't put a credential in the request itself.** A password, token or key written into `url`
+(including `https://user:pass@host` or a token in the path), a header's value, `queryParams` or
+`body` is sent as-is and stored in workflow history as plain text, unless payloads are
+[encrypted](encryption.md). The Outbound Connector redacts only secrets it reads from its own
+variables, so it won't hide these in responses or errors either.
+
+The variable's name must start with `HTTP_CONNECTOR_SECRET_`. Without that prefix, any caller could
+cause the Outbound Connector to forward any environment variable (such as its Temporal API key) to
+a URL the caller controls; any other name is sent as the literal text.
+
+Every secret variable also needs a partner, the same name plus `_DOMAINS`, listing the hosts the secret may be sent to. Without one, the Outbound Connector doesn't start. It is a list like `HTTP_CONNECTOR_ALLOWED_DOMAINS`: comma-separated domains, each allowing itself and its subdomains, or IPv4 addresses, each allowing only itself. A request that would send a secret to any other host fails, not retried, before anything is sent, so a caller can't send one API's key to another allowed host:
+
+```
+HTTP_CONNECTOR_SECRET_WEATHER may not be sent to "api.example.com": it isn't in HTTP_CONNECTOR_SECRET_WEATHER_DOMAINS
 ```
 
 A key one service uses on several domains lists them all, and a key on a host by address lists the address:
@@ -155,22 +156,23 @@ export HTTP_CONNECTOR_SECRET_LAN_TOKEN_DOMAINS=10.0.0.5
 
 `DISABLE ALLOWLIST` as a list lets the secret go to any host `HTTP_CONNECTOR_ALLOWED_DOMAINS` allows. A variable ending in `_DOMAINS` is always a list, never a secret, and a request can't name one as a key. A list whose secret is unset or empty also stops the Outbound Connector, which catches a misspelled name.
 
-Any other header value is sent as-is and stored in workflow history.
+The rate-limit key (see [Errors — rate limiting](errors.md)) is the URL plus the names of the
+secret variables the request names, never their values.
 
 The Outbound Connector also prevents keys from leaking in responses:
 
-- **Echoes are redacted.** Some endpoints echo back what they received (httpbin does). Every secret value, and the credentials of a header variable without the scheme, is replaced with `[REDACTED]` in the response's status, headers, and body, and in error messages — raw, URL-escaped, quoted, and JSON-escaped. Base64-encoded values are not caught.
+- **Echoes are redacted.** Some endpoints echo back what they received (httpbin does). Every secret value, and the base64 credentials of a `Basic user:NAME` header, is replaced with `[REDACTED]` in the response's status, headers, and body, and in error messages — raw, URL-escaped, quoted, and JSON-escaped. Other encodings of a key are not caught.
 - **Redirects are off by default.** See [Redirects](#redirects).
 
 ## Redirects
 
-By default the Outbound Connector follows no redirects, not even to the same host. A 3xx fails as a non-retryable `ClientError` whose details hold the response, including its `Location`; the caller can request that URL itself if it should be followed.
+By default the Outbound Connector follows no redirects, not even to the same host. A 3xx fails as a non-retryable error whose detail is the response, including its `Location`; the caller can request that URL itself if it should be followed.
 
 Set `HTTP_CONNECTOR_ALLOW_REDIRECTS=true` on the Outbound Connector to follow them, up to 10. Any value other than `true` or `false` (or another value Go's `strconv.ParseBool` accepts) makes the Outbound Connector exit at startup. With redirects on:
 
-- **Never to plaintext.** A redirect from `https` to a non-`https` URL is not followed; it is returned as a `ClientError`.
+- **Never to plaintext.** A redirect from `https` to a non-`https` URL is not followed; it fails as a non-retryable error with the 3xx as its detail.
 - **Only to allowed domains.** Every redirect is checked against `HTTP_CONNECTOR_ALLOWED_DOMAINS` (see [Allowed domains](#allowed-domains)). With `DISABLE ALLOWLIST`, a redirect can go to any host.
-- **Secrets stay with the original site.** Once a redirect goes to a host that is neither the original host nor a subdomain of it, Go drops the `Authorization` and `Cookie` headers, and the Outbound Connector also drops every header filled from an `HTTP_CONNECTOR_SECRET_*` variable. They stay dropped if a later redirect comes back. `Referer`, which would carry a query-parameter API key, is never sent on a redirect.
+- **Secrets stay with the original site.** Once a redirect goes to a host that is neither the original host nor a subdomain of it, Go drops the `Authorization` and `Cookie` headers, and the Outbound Connector also drops every header filled from an `HTTP_CONNECTOR_SECRET_*` variable. They stay dropped if a later redirect comes back. A key in a query parameter isn't carried to the redirect's URL. `Referer`, which would carry it, is never sent on a redirect.
 - **Literal headers follow.** A header with a literal value, such as `"X-Api-Key": "abc"`, is sent to every host the redirect reaches, as Go, curl and Python `requests` do. Use a secret variable for any credential.
 
 ## Allowed domains
@@ -181,13 +183,13 @@ To exclude part of an allowed domain, add an entry starting with `!`. `mydomain.
 
 To allow any host, set it to `DISABLE ALLOWLIST` (case does not matter; it must be the whole value). The Outbound Connector then calls any `http` or `https` URL, including addresses on the Outbound Connector's own network.
 
-A request to a disallowed host fails with `InvalidRequest`:
+A request to a disallowed host is rejected when the operation starts, with a `BAD_REQUEST` handler error:
 
 ```
 domain "example.com" is not on the Outbound Connector's list of allowed domains
 ```
 
-Followed redirects are checked too. A redirect to a host not on the list is not followed and fails as a `ClientError`:
+Followed redirects are checked too. A redirect to a host not on the list is not followed and fails as a non-retryable error, with the redirect as its detail:
 
 ```
 https://docs.example.com/start redirected to "evil.example.net", which is not on the Outbound Connector's
