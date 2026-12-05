@@ -25,7 +25,9 @@
 //     as "Basic user:NAME", which the Outbound Connector encodes again. A key in a query parameter
 //     or another header, such as X-Api-Key, isn't checked: name the secret there too. A query
 //     parameter that names a secret is passed as one of the connector's query parameters, where
-//     the Outbound Connector fills it in; it may appear only once.
+//     the Outbound Connector fills it in (percent-encoded or not); it may appear only once.
+//   - A URL with a user name or password in it fails before anything starts: use SetBasicAuth with
+//     a secret's name as the password.
 //   - The response comes back once the Outbound Connector has finished, retries included. A final
 //     HTTP failure, such as a 404 or a 503 retried until the operation's timeout, is a normal
 //     *http.Response, as http.Client returns one; a failure with no usable response (a host not
@@ -247,6 +249,14 @@ var counters = struct {
 // text, and an Authorization header must name a secret (see authorization). It closes req's body.
 // Its errors are non-retryable ApplicationErrors: the request is wrong, and nothing was started.
 func toInput(req *http.Request, logger log.Logger) (httpapi.RequestInput, error) {
+	if req.URL.User != nil {
+		err := temporal.NewNonRetryableApplicationError(fmt.Sprintf(
+			"%s %s: the URL has a user name or password in it, which would be stored in workflow history and visible to anyone who can read it; "+
+				"nothing was sent. Put the password in an %s* variable on the Outbound Connector and use SetBasicAuth(user, \"%sNAME\")",
+			req.Method, req.URL.Redacted(), httpconnector.SecretEnvPrefix, httpconnector.SecretEnvPrefix), "", nil)
+		logger.Error("Request not sent", "method", req.Method, "url", req.URL.Redacted(), "error", err)
+		return httpapi.RequestInput{}, err
+	}
 	in, err := splitQuery(req)
 	if err != nil {
 		logger.Error("Request not sent", "method", req.Method, "url", req.URL.Redacted(), "error", err)
@@ -317,9 +327,7 @@ func mayNameSecret(v string) bool {
 // and the rest of the URL stays as it is. The input holds one value per parameter, so a repeated
 // parameter that names a secret is refused.
 func splitQuery(req *http.Request) (httpapi.RequestInput, error) {
-	if !mayNameSecret(req.URL.RawQuery) {
-		return httpapi.RequestInput{URL: req.URL.String()}, nil
-	}
+	// Decoded, so a percent-encoded name is found too.
 	q := req.URL.Query()
 	params := map[string]string{}
 	for k, vs := range q {
@@ -334,13 +342,12 @@ func splitQuery(req *http.Request) (httpapi.RequestInput, error) {
 		params[k] = vs[0]
 		q.Del(k)
 	}
+	if len(params) == 0 {
+		return httpapi.RequestInput{URL: req.URL.String()}, nil // the query as it was
+	}
 	u := *req.URL
 	u.RawQuery = q.Encode()
-	in := httpapi.RequestInput{URL: u.String()}
-	if len(params) > 0 {
-		in.QueryParams = &httpapi.RequestInputQueryParams{AdditionalProperties: params}
-	}
-	return in, nil
+	return httpapi.RequestInput{URL: u.String(), QueryParams: &httpapi.RequestInputQueryParams{AdditionalProperties: params}}, nil
 }
 
 // authorization is the Authorization header value v to pass on: v itself if it names a secret

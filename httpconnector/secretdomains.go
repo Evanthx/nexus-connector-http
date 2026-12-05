@@ -115,10 +115,10 @@ var schemeAndKey = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+.^_|~-]+ [^ ]+$`)
 // AllowedDomainsEnvVar. The request operation calls it before starting the activity, and
 // Request before sending. The error names variables and the host, never a value.
 //
-// Redirects need no check of their own. A redirect is sent a secret only while it stays on the
-// original host or its subdomains, all of which are in the list since the original host is: the
-// Outbound Connector drops secret headers once a redirect leaves (see checkRedirect), and a key in the
-// query isn't carried over.
+// A redirect is sent a secret header only while it stays on the original host or its subdomains
+// and every secret in the header may go to its host: an exclusion in the list can rule out a
+// subdomain of the original host. checkRedirect checks each redirect, and a key in the query isn't
+// carried over.
 func (a *HTTPActivities) CheckSecretDomains(req httpapi.RequestInput) error {
 	vars := requestSecretVars(req)
 	if len(vars) == 0 {

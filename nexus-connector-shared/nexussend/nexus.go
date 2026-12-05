@@ -55,12 +55,20 @@ func (n *Nexus) Send(ctx context.Context, op Operation) error {
 	return err
 }
 
-// refusedAsTooLarge reports whether the server refused an operation because its input is larger
-// than the server allows: the one refusal that is about the messages, not the setup. Other
-// refusals, including other InvalidArguments such as an operation timeout the namespace doesn't
-// allow, would refuse every message alike, so they are retried, and the Inbound Connector waits for
-// the setup to be fixed rather than sending every message to the dead-letter destination.
+// refusedAsTooLarge reports whether an operation was refused because its input is too large: the
+// one refusal that is about the messages, not the setup. That is the server's InvalidArgument
+// ("exceeds size limit"), or gRPC's own limit on a request's size, which comes first for a large
+// enough input: ResourceExhausted with no cause, saying "message larger than max". Other refusals,
+// including throttling and quotas (ResourceExhausted with a cause) and other InvalidArguments such
+// as an operation timeout the namespace doesn't allow, would refuse every message alike, so they
+// are retried, and the Inbound Connector waits for the setup to be fixed rather than sending every
+// message to the dead-letter destination.
 func refusedAsTooLarge(err error) bool {
 	var invalid *serviceerror.InvalidArgument
-	return errors.As(err, &invalid) && strings.Contains(invalid.Error(), "exceeds size limit")
+	if errors.As(err, &invalid) && strings.Contains(invalid.Error(), "exceeds size limit") {
+		return true
+	}
+	var exhausted *serviceerror.ResourceExhausted
+	return errors.As(err, &exhausted) && exhausted.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED &&
+		strings.Contains(exhausted.Error(), "message larger than max")
 }

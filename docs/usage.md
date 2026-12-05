@@ -134,8 +134,9 @@ the key in it, and put the scheme in the request, or let `Authorization` default
 as `HTTP_CONNECTOR_SECRET_Stripe`, also stops the Outbound Connector at startup: a request matches
 only those characters, so it could never name that variable, and would match a shorter one instead.
 
-**Don't put a credential in the request itself.** A password, token or key written into `url`
-(including `https://user:pass@host` or a token in the path), a header's value, `queryParams` or
+**Don't put a credential in the request itself.** A URL with a user name or password in it
+(`https://user:pass@host`) is refused, never sent; use `Basic user:HTTP_CONNECTOR_SECRET_X` instead.
+A password, token or key written anywhere else in `url` (such as a token in the path), a header's value, `queryParams` or
 `body` is sent as-is and stored in workflow history as plain text, unless payloads are
 [encrypted](encryption.md). The Outbound Connector redacts only secrets it reads from its own
 variables, so it won't hide these in responses or errors either.
@@ -175,14 +176,15 @@ Set `HTTP_CONNECTOR_ALLOW_REDIRECTS=true` on the Outbound Connector to follow th
 
 - **Never to plaintext.** A redirect from `https` to a non-`https` URL is not followed; it fails as a non-retryable error with the 3xx as its detail.
 - **Only to allowed domains.** Every redirect is checked against `HTTP_CONNECTOR_ALLOWED_DOMAINS` (see [Allowed domains](#allowed-domains)). With `DISABLE ALLOWLIST`, a redirect can go to any host.
-- **Secrets stay with the original site.** Once a redirect goes to a host that is neither the original host nor a subdomain of it, Go drops the `Authorization` and `Cookie` headers, and the Outbound Connector also drops every header filled from an `HTTP_CONNECTOR_SECRET_*` variable. They stay dropped if a later redirect comes back. A key in a query parameter isn't carried to the redirect's URL. `Referer`, which would carry it, is never sent on a redirect.
+- **Secrets stay with the original site.** Once a redirect goes to a host that is neither the original host nor a subdomain of it, Go drops the `Authorization` and `Cookie` headers, and the Outbound Connector also drops every header filled from an `HTTP_CONNECTOR_SECRET_*` variable. They stay dropped if a later redirect comes back. On the original site, a header is also dropped on a redirect to a host one of its secrets' `_DOMAINS` lists doesn't allow, such as a subdomain the list excludes. A key in a query parameter isn't carried to the redirect's URL. `Referer`, which would carry it, is never sent on a redirect.
+- **A `Location` that can't be parsed** isn't followed: the 3xx is the response, which fails, not retried, so a request the server already received is never sent again.
 - **Literal headers follow.** A header with a literal value, such as `"X-Api-Key": "abc"`, is sent to every host the redirect reaches, as Go, curl and Python `requests` do. Use a secret variable for any credential.
 
 ## Allowed domains
 
 `HTTP_CONNECTOR_ALLOWED_DOMAINS` is required. Set it on the Outbound Connector to a comma-separated list of domains, such as `temporal.io, google.com, stripe.com`. Spaces are ignored; case does not matter. A domain allows itself and all its subdomains: `temporal.io` allows `docs.temporal.io` but not `eviltemporal.io`. An IPv4 address such as `10.0.0.5` allows only that exact address, not names under it such as `x.10.0.0.5`. It must be a complete address: a partial one such as `10.0` or `0.5` is rejected, since an entry ending in a number is read as an IPv4 address. Each entry must be a bare domain of at least two labels, with no scheme, port, path, or wildcard: a single label such as `com` or `localhost` is rejected, since `com` would allow every `.com` host. An invalid or empty entry, or leaving the variable unset or empty, makes the Outbound Connector exit at startup.
 
-To exclude part of an allowed domain, add an entry starting with `!`. `mydomain.foo, !subdomain.mydomain.foo` allows `mydomain.foo` and its subdomains, except `subdomain.mydomain.foo` and everything under it, such as `api.subdomain.mydomain.foo`. An exclusion always wins, whatever the order of the entries. It must be a subdomain of a domain on the list: an exclusion that excludes nothing, or excludes a whole listed domain, makes the Outbound Connector exit at startup, as does a list of only exclusions. A secret's `_DOMAINS` list takes exclusions the same way.
+To exclude part of an allowed domain, add an entry starting with `!`. `mydomain.foo, !subdomain.mydomain.foo` allows `mydomain.foo` and its subdomains, except `subdomain.mydomain.foo` and everything under it, such as `api.subdomain.mydomain.foo`. An exclusion always wins, whatever the order of the entries. It must be a subdomain of a domain on the list: an exclusion that excludes nothing, or excludes a whole listed domain, makes the Outbound Connector exit at startup, as does a list of only exclusions. A secret's `_DOMAINS` list takes exclusions the same way. Write an internationalized domain in its ASCII form, such as `xn--bcher-kva.example.com` for `bücher.example.com`: a request's host is converted to that form, as Go does before connecting, before it is matched.
 
 To allow any host, set it to `DISABLE ALLOWLIST` (case does not matter; it must be the whole value). The Outbound Connector then calls any `http` or `https` URL, including addresses on the Outbound Connector's own network.
 

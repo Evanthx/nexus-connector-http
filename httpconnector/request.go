@@ -94,6 +94,16 @@ func parseURL(rawURL string) (*url.URL, error) {
 	if u.Host == "" {
 		return nil, fmt.Errorf("invalid URL %q: it has no host", rawURL)
 	}
+	if u.User != nil {
+		// The input, and so workflow history, holds the URL, and Go's client would send it as basic
+		// auth. The error shows the URL without the password.
+		return nil, fmt.Errorf("invalid URL %q: it has a user name or password in it, which would be stored in workflow history; "+
+			"put the password in an %s* variable on the Outbound Connector and send it in Authorization, as \"Basic user:%sNAME\"",
+			u.Redacted(), SecretEnvPrefix, SecretEnvPrefix)
+	}
+	if _, err := asciiHost(u.Hostname()); err != nil {
+		return nil, fmt.Errorf("invalid URL %q: its host isn't a valid internationalized domain name: %w", rawURL, err)
+	}
 	return u, nil
 }
 
@@ -259,20 +269,21 @@ func secretNames(v string) []string {
 	return secretName.FindAllString(v, -1)
 }
 
-// secretHeaders are the canonical names of req's headers whose values name a secret variable. The
-// Outbound Connector fills the secret in, so it stays out of the request and its history, and drops
-// these headers on a redirect that leaves the original site (see checkRedirect).
-func secretHeaders(req httpapi.RequestInput) []string {
+// secretHeaders maps the canonical name of each of req's headers whose value names a secret
+// variable to the variables it names. The Outbound Connector fills the secrets in, so they stay out
+// of the request and its history, and on a redirect drops each header that leaves the original
+// site or goes to a host one of its secrets' _DOMAINS lists doesn't allow (see checkRedirect).
+func secretHeaders(req httpapi.RequestInput) map[string][]string {
 	if req.Headers == nil {
 		return nil
 	}
-	var names []string
+	headers := map[string][]string{}
 	for k, v := range req.Headers.AdditionalProperties {
-		if secretName.MatchString(v) {
-			names = append(names, http.CanonicalHeaderKey(k))
+		if names := secretNames(v); len(names) > 0 {
+			headers[http.CanonicalHeaderKey(k)] = names
 		}
 	}
-	return names
+	return headers
 }
 
 // secrets are the values of the secret variables req names that are set in env, for redact: each

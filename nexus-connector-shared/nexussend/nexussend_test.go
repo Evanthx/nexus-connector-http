@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 )
 
@@ -45,6 +46,15 @@ func TestRefusedAsTooLarge(t *testing.T) {
 	require.True(t, refusedAsTooLarge(serviceerror.NewInvalidArgument("input exceeds size limit")))
 	require.False(t, refusedAsTooLarge(serviceerror.NewInvalidArgument("schedule-to-close timeout exceeds the namespace maximum")))
 	require.False(t, refusedAsTooLarge(serviceerror.NewNotFound("endpoint not found")))
+
+	// gRPC's own limit on a request's size, before the server's: ResourceExhausted with no cause.
+	require.True(t, refusedAsTooLarge(serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
+		"grpc: received message larger than max (5000123 vs. 4194304)")))
+	require.True(t, refusedAsTooLarge(fmt.Errorf("start: %w", serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
+		"grpc: trying to send message larger than max (5000123 vs. 4194304)"))))
+	// Throttling and quotas are retried.
+	require.False(t, refusedAsTooLarge(serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, "namespace rate limit exceeded")))
+	require.False(t, refusedAsTooLarge(serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, "busy")))
 }
 
 func TestBackoff(t *testing.T) {

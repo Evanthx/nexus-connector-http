@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -130,4 +131,52 @@ func TestRequest_RedirectBackDoesNotRestoreSecrets(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, sent{path: "/landing"}, <-got)
+}
+
+// A redirect that stays within the original host keeps a secret header only if the redirect's host
+// is on the secret's _DOMAINS list: an exclusion there (a subdomain of the original host the global
+// allowlist allows) drops it, while other secrets' headers go on.
+func TestCheckRedirect_SecretsListDecidesOnSite(t *testing.T) {
+	a := newWithWindow(testWindow)
+	a.allowRedirects = true
+	auth := SecretEnvPrefix + "AUTH"
+	a.secretDomains[auth] = []string{"example.com", "!evil.api.example.com"}
+	a.secretDomains[testSecretVar] = []string{"example.com"}
+	policy := a.checkRedirect(secretHeaders(httpapi.RequestInput{URL: "https://api.example.com/", Headers: headers(map[string]string{
+		"Authorization": "Bearer " + auth, "X-Api-Key": testSecretVar,
+	})}))
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://api.example.com/", nil)}
+	for target, keepAuth := range map[string]bool{"https://evil.api.example.com/": false, "https://ok.api.example.com/": true} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer t0ken")
+		req.Header.Set("X-Api-Key", "s3cr3t")
+		require.NoError(t, policy(req, via), target)
+		require.Equal(t, keepAuth, req.Header.Get("Authorization") != "", target)
+		require.Equal(t, "s3cr3t", req.Header.Get("X-Api-Key"), target)
+	}
+}
+
+// A 3xx whose Location can't be parsed is the response, as a redirect not followed is: final, with
+// its Location, and sent once. Go's client would instead fail before the redirect policy runs, and
+// that error would be retried, sending a write the server already received again.
+func TestRequest_BadLocationIsFinal(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Location", "/%zz")
+			w.WriteHeader(http.StatusFound)
+		}))
+		a := newWithWindow(testWindow)
+		a.allowRedirects = allow
+		_, err := runRequest(t, a, httpapi.RequestInput{URL: srv.URL, Method: new(httpapi.RequestInputMethodPost), Body: new("x")})
+		srv.Close()
+		ae := appErr(t, err)
+		requireKind(t, kindFinal, ae)
+		var out httpapi.RequestOutput
+		require.NoError(t, ae.Details(&out))
+		require.Equal(t, int64(http.StatusFound), out.StatusCode, "allowRedirects=%v", allow)
+		require.Equal(t, []string{"/%zz"}, out.Headers.AdditionalProperties["Location"], "allowRedirects=%v", allow)
+		require.Equal(t, int32(1), hits.Load())
+	}
 }

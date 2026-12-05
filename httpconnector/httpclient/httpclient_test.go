@@ -147,6 +147,22 @@ func TestToInput_SecretInQuery(t *testing.T) {
 	require.Equal(t, "https://api.example.com/x?a=b", in.URL)
 	require.Equal(t, &httpapi.RequestInputQueryParams{AdditionalProperties: map[string]string{"api_key": secret}}, in.QueryParams)
 
+	// A percent-encoded name is found in the decoded value, and moves too.
+	req, err = http.NewRequest(http.MethodGet, "https://api.example.com/x?a=b&api_key=HTTP%5FCONNECTOR%5FSECRET%5FSTRIPE", nil)
+	require.NoError(t, err)
+	in, err = toInput(req, testLogger)
+	require.NoError(t, err)
+	require.Equal(t, "https://api.example.com/x?a=b", in.URL)
+	require.Equal(t, secret, in.QueryParams.AdditionalProperties["api_key"])
+
+	// A query that names no secret is left exactly as it was, unencoded order and all.
+	req, err = http.NewRequest(http.MethodGet, "https://api.example.com/x?z=1&a=%41", nil)
+	require.NoError(t, err)
+	in, err = toInput(req, testLogger)
+	require.NoError(t, err)
+	require.Equal(t, "https://api.example.com/x?z=1&a=%41", in.URL)
+	require.Nil(t, in.QueryParams)
+
 	// A name in the wrong case moves too, so the Outbound Connector refuses it rather than sending
 	// it as it is in the URL.
 	req, err = http.NewRequest(http.MethodGet, "https://api.example.com/x?api_key=http_connector_secret_stripe", nil)
@@ -164,6 +180,19 @@ func TestToInput_SecretInQuery(t *testing.T) {
 	require.ErrorAs(t, err, &appErr)
 	require.True(t, appErr.NonRetryable())
 	require.Contains(t, appErr.Message(), `query parameter "api_key" is repeated`)
+}
+
+// A URL with a user name or password fails before anything starts: the input would carry the
+// credential into workflow history, and the Outbound Connector's client would send it as basic auth.
+func TestToInput_URLUserinfoRefused(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://bob:pw-never-shown@api.example.com/items", nil)
+	require.NoError(t, err)
+	_, err = toInput(req, testLogger)
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	require.True(t, appErr.NonRetryable())
+	require.Contains(t, appErr.Message(), "has a user name or password in it")
+	require.NotContains(t, appErr.Message(), "pw-never-shown")
 }
 
 // The Authorization check finds the header whatever its key's case: req.Header can hold a key that

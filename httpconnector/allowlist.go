@@ -5,6 +5,9 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 // AllowedDomainsEnvVar names the environment variable on the Outbound Connector that limits which
@@ -179,8 +182,23 @@ func isIP(s string) bool {
 	return err == nil
 }
 
-// normalHost is a URL's host name as the allowed domains are matched against it: lower case,
-// without a port or trailing dot.
+// normalHost is a URL's host name as the allowed domains are matched against it: in the ASCII form
+// Go's transport dials (an internationalized name such as bücher.example.com becomes
+// xn--bcher-kva.example.com, as list entries are written), lower case, without a port or trailing
+// dot. parseURL refuses a host with no ASCII form, so the conversion doesn't fail here.
 func normalHost(hostname string) string {
+	if ascii, err := asciiHost(hostname); err == nil {
+		hostname = ascii
+	}
 	return strings.TrimSuffix(strings.ToLower(hostname), ".")
+}
+
+// asciiHost is hostname in ASCII, converted as Go's transport converts it before dialing.
+func asciiHost(hostname string) (string, error) {
+	for i := range len(hostname) {
+		if hostname[i] >= utf8.RuneSelf {
+			return idna.Lookup.ToASCII(hostname)
+		}
+	}
+	return hostname, nil
 }

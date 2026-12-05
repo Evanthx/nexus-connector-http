@@ -103,9 +103,10 @@ it. A `Basic` header, as `SetBasicAuth` makes, is decoded, and if the name is in
 as `Basic user:NAME`, which the Outbound Connector encodes again with the key. A key in a query
 parameter or another header, such as `X-Api-Key`, isn't checked: put the name there too. A query
 parameter that names a secret, as in `?api_key=HTTP_CONNECTOR_SECRET_X`, is passed to the connector
-as one of its query parameters, where the Outbound Connector fills it in; it may appear only once.
-A secret name in the wrong case, such as `http_connector_secret_x`, fails the request before
-anything is sent.
+as one of its query parameters, where the Outbound Connector fills it in (percent-encoded or not); it
+may appear only once. A secret name in the wrong case, such as `http_connector_secret_x`, or a URL
+with a user name or password in it (`https://user:pass@host`), fails the request before anything is
+sent: use `SetBasicAuth(user, "HTTP_CONNECTOR_SECRET_X")` for basic auth.
 
 ### Caveats, by form
 

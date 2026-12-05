@@ -187,7 +187,12 @@ true; an unfollowed 3xx fails, not retried, with its response. When true, they f
 policy (up to 10), except https → http, and except to a host outside
 `HTTP_CONNECTOR_ALLOWED_DOMAINS` unless it is `DISABLE ALLOWLIST`. `Referer` is never sent on a redirect, and once a
 redirect leaves the original host and its subdomains, headers filled from a secret are dropped,
-as Go drops `Authorization` and `Cookie`. Headers with literal values follow the redirect.
+as Go drops `Authorization` and `Cookie`; on the original site, a header is also dropped on a
+redirect to a host one of its secrets' `_DOMAINS` lists excludes. Headers with literal values follow
+the redirect. A 3xx whose `Location` can't be parsed is the response, not followed, so a write is
+never resent (`locationGuard`). Host names are matched in ASCII (`normalHost`, as Go's transport
+dials: `bücher.example.com` is `xn--bcher-kva.example.com`), and a URL with `user:pass@` is
+refused.
 
 ## Encryption
 

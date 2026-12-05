@@ -76,8 +76,9 @@ func TestErrors_EmptyTypeAndOneRequestOutput(t *testing.T) {
 				w.Header().Set("Location", "/%zz")
 				w.WriteHeader(http.StatusFound)
 			},
-			setup:    func(a *HTTPActivities, _ httpapi.RequestInput) { a.allowRedirects = true },
-			wantKind: kindRetry,
+			setup:      func(a *HTTPActivities, _ httpapi.RequestInput) { a.allowRedirects = true },
+			wantKind:   kindFinal,
+			wantStatus: http.StatusFound,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

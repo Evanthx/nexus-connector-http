@@ -3,6 +3,7 @@ package httpconnector
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -29,13 +30,14 @@ func TestCheckDomain(t *testing.T) {
 		"https://temporal.io.evil.com/",
 		"https://evil.com/temporal.io",
 		"https://evil.com/?u=https://temporal.io",
-		"https://temporal.io@evil.com/",
 		"http://127.0.0.2/",
 		"http://x.127.0.0.1/",
 	} {
 		err := a.CheckDomain(blocked)
 		require.ErrorContains(t, err, "is not on the Outbound Connector's list of allowed domains", blocked)
 	}
+	// A URL with userinfo, which can make another host look like an allowed one, is refused.
+	require.ErrorContains(t, a.CheckDomain("https://temporal.io@evil.com/"), "has a user name or password in it")
 }
 
 // A request to a host that isn't allowed fails, not retried, without being sent, and one
@@ -162,4 +164,31 @@ func TestAllowedHost_Exclusions(t *testing.T) {
 	require.False(t, a.allowedHost("internal.example.com"))
 	require.False(t, a.allowedHost("db.internal.example.com"))
 	require.True(t, a.allowedHost("api.example.com"))
+}
+
+// An internationalized host name is matched in the ASCII form Go's transport dials, so an
+// exclusion, which a list gives in that form, holds for the Unicode spelling too, for the allowed
+// domains, a secret's list and a redirect. A host that has no ASCII form is an invalid URL.
+func TestHosts_InternationalizedNames(t *testing.T) {
+	a := newWithWindow(testWindow)
+	a.domains = []string{"example.com", "!xn--bcher-kva.example.com"}
+	for _, blocked := range []string{"https://bücher.example.com/", "https://BÜCHER.example.com/", "https://x.bücher.example.com/"} {
+		require.ErrorContains(t, a.CheckDomain(blocked), `xn--bcher-kva.example.com"`, blocked)
+		require.False(t, a.allowedHost(normalHost(mustParse(t, blocked).Hostname())), blocked)
+	}
+	require.NoError(t, a.CheckDomain("https://bäcker.example.com/"))
+
+	t.Setenv(testSecretVar, "s3cr3t")
+	a.secretDomains[testSecretVar] = []string{"example.com", "!xn--bcher-kva.example.com"}
+	require.ErrorContains(t, a.CheckSecretDomains(httpapi.RequestInput{URL: "https://bücher.example.com/", QueryParams: query("k", testSecretVar)}),
+		"may not be sent to")
+
+	require.ErrorContains(t, Validate(httpapi.RequestInput{URL: "https://a\u200d\u0301.example.com/"}), "invalid URL")
+}
+
+func mustParse(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	return u
 }

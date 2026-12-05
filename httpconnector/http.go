@@ -233,7 +233,9 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 
 	secrets := secrets(a.env, req)
 	start := time.Now()
-	resp, err := (&http.Client{Timeout: a.requestTimeout(), CheckRedirect: a.checkRedirect(secretHeaders(req))}).Do(httpReq)
+	guard := &locationGuard{base: http.DefaultTransport}
+	resp, err := (&http.Client{Timeout: a.requestTimeout(), CheckRedirect: a.checkRedirect(secretHeaders(req)), Transport: guard}).Do(httpReq)
+	guard.restore(resp)
 	if err != nil {
 		// A *url.Error repeats the URL sent, which can have the API key in its query; req.URL can't.
 		var urlErr *url.Error
@@ -278,40 +280,12 @@ func (a *HTTPActivities) Send(ctx context.Context, req httpapi.RequestInput) (ht
 		DurationMillis: time.Since(start).Milliseconds(),
 	}
 	redactResponse(&out, secrets)
+
+	usable, err := checkBody(logger, req.URL, resp, body, err, start, a.requestTimeout(), secrets, out)
 	if err != nil {
-		if timedOut(err, start, a.requestTimeout()) {
-			msg := fmt.Sprintf("reading the response from %s: not finished within %s", req.URL, a.requestTimeout())
-			return httpapi.RequestOutput{}, retryableError(msg, out)
-		}
-		msg := redact(fmt.Sprintf("reading the response from %s: %v", req.URL, err), secrets)
-		return httpapi.RequestOutput{}, retryableError(msg, out)
+		return httpapi.RequestOutput{}, err
 	}
-	if len(body) > maxResponseBytes {
-		msg := fmt.Sprintf("%s returned status %d, but its body is over the Outbound Connector's %d MiB limit, so the response isn't returned",
-			req.URL, resp.StatusCode, maxResponseBytes>>20)
-		return httpapi.RequestOutput{}, finalError(msg, out)
-	}
-
-	// The contract's body is a string, so it must be text: JSON would silently replace invalid bytes
-	// with U+FFFD. A 2xx with such a body fails, not retried, saying the request was received:
-	// sending it again would repeat whatever it did. Any other status keeps its own result (see
-	// ApplyStatus), so a 429 or 503 is still retried, with the response but not its body.
-	text := utf8.Valid(body)
-	if !text {
-		// Redact before cutting: a secret that crosses the cut would no longer match.
-		start := redact(strconv.Quote(string(body)), secrets)
-		start = start[:min(len(start), logBodyBytes)]
-		logger.Warn("Response body isn't text (UTF-8), so it isn't returned", "url", redact(req.URL, secrets),
-			"status", resp.StatusCode, "contentType", resp.Header.Get("Content-Type"), "bodyBytes", len(body),
-			"bodyStart", start)
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			msg := fmt.Sprintf("%s received the request and answered with status %d, but the response body isn't text (UTF-8), so it can't be returned",
-				req.URL, resp.StatusCode)
-			return httpapi.RequestOutput{}, finalError(msg, out)
-		}
-	}
-
-	if text {
+	if usable {
 		out.Body = redact(string(body), secrets)
 	}
 	if err := a.ApplyStatus(ctx, req, resp.StatusCode, out); err != nil {
@@ -385,4 +359,56 @@ func loggerFor(ctx context.Context) log.Logger {
 		return temporalnexus.GetLogger(ctx)
 	}
 	return log.NewStructuredLogger(slog.Default())
+}
+
+// checkBody reports whether resp's body, read as body with readErr, can be returned. A body that
+// can't (unreadable, over the limit, or not text) fails a 2xx with an error, using out, the
+// response without its body. Any other status keeps its own result (see ApplyStatus), with the
+// response but not its body, so a 429 is still rate limited, with its Retry-After, and a 503
+// retried: checkBody then returns false and no error.
+func checkBody(logger log.Logger, url string, resp *http.Response, body []byte, readErr error, start time.Time, timeout time.Duration,
+	secrets []string, out httpapi.RequestOutput) (bool, error) {
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	if readErr != nil {
+		if success {
+			if timedOut(readErr, start, timeout) {
+				msg := fmt.Sprintf("reading the response from %s: not finished within %s", url, timeout)
+				return false, retryableError(msg, out)
+			}
+			msg := redact(fmt.Sprintf("reading the response from %s: %v", url, readErr), secrets)
+			return false, retryableError(msg, out)
+		}
+		logger.Warn("Couldn't read the response body, so it isn't returned", "url", redact(url, secrets),
+			"status", resp.StatusCode, "error", redact(readErr.Error(), secrets))
+		return false, nil
+	}
+	if len(body) > maxResponseBytes {
+		if success {
+			msg := fmt.Sprintf("%s returned status %d, but its body is over the Outbound Connector's %d MiB limit, so the response isn't returned",
+				url, resp.StatusCode, maxResponseBytes>>20)
+			return false, finalError(msg, out)
+		}
+		logger.Warn("Response body is over the size limit, so it isn't returned", "url", redact(url, secrets),
+			"status", resp.StatusCode, "limitMiB", maxResponseBytes>>20)
+		return false, nil
+	}
+
+	// The contract's body is a string, so it must be text: JSON would silently replace invalid bytes
+	// with U+FFFD. A 2xx with such a body fails, not retried, saying the request was received:
+	// sending it again would repeat whatever it did.
+	if !utf8.Valid(body) {
+		// Redact before cutting: a secret that crosses the cut would no longer match.
+		bodyStart := redact(strconv.Quote(string(body)), secrets)
+		bodyStart = bodyStart[:min(len(bodyStart), logBodyBytes)]
+		logger.Warn("Response body isn't text (UTF-8), so it isn't returned", "url", redact(url, secrets),
+			"status", resp.StatusCode, "contentType", resp.Header.Get("Content-Type"), "bodyBytes", len(body),
+			"bodyStart", bodyStart)
+		if success {
+			msg := fmt.Sprintf("%s received the request and answered with status %d, but the response body isn't text (UTF-8), so it can't be returned",
+				url, resp.StatusCode)
+			return false, finalError(msg, out)
+		}
+		return false, nil
+	}
+	return true, nil
 }

@@ -3,6 +3,7 @@ package httpconnector
 import (
 	"fmt"
 	"net/http"
+	"slices"
 )
 
 // AllowRedirectsEnvVar names the environment variable on the Outbound Connector that decides whether
@@ -12,7 +13,8 @@ import (
 const AllowRedirectsEnvVar = "HTTP_CONNECTOR_ALLOW_REDIRECTS"
 
 // checkRedirect returns the http.Client CheckRedirect policy for a request whose secretHeaders,
-// from secretHeaders, were filled from the Outbound Connector's secret variables.
+// from secretHeaders (each header to the secret variables it names), were filled from the
+// Outbound Connector's secret variables.
 //
 // Unless AllowRedirectsEnvVar is true, no redirect is followed: Request gets the 3xx itself as
 // the response, which fails, not retried. Otherwise it is http.Client's default policy (at
@@ -28,7 +30,10 @@ const AllowRedirectsEnvVar = "HTTP_CONNECTOR_ALLOW_REDIRECTS"
 //   - Once a redirect leaves the original host and its subdomains, the secret headers are dropped
 //     too, as http.Client itself drops Authorization and Cookie (see leftSite). Headers the caller
 //     set to a literal value are sent on, as http.Client does.
-func (a *HTTPActivities) checkRedirect(secretHeaders []string) func(*http.Request, []*http.Request) error {
+//   - A secret header is also dropped on a redirect to a host one of its secrets' _DOMAINS lists
+//     doesn't allow, such as a subdomain of the original host the list excludes: the request was
+//     checked against the lists (CheckSecretDomains), so every host the secret reaches must be too.
+func (a *HTTPActivities) checkRedirect(secretHeaders map[string][]string) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if !a.allowRedirects {
 			return http.ErrUseLastResponse
@@ -43,8 +48,10 @@ func (a *HTTPActivities) checkRedirect(secretHeaders []string) func(*http.Reques
 			return &redirectNotAllowedError{host: host}
 		}
 		req.Header.Del("Referer")
-		if leftSite(req, via) {
-			for _, name := range secretHeaders {
+		left := leftSite(req, via)
+		host := normalHost(req.URL.Hostname())
+		for name, vars := range secretHeaders {
+			if left || slices.ContainsFunc(vars, func(v string) bool { return !a.secretAllowed(v, host) }) {
 				req.Header.Del(name)
 			}
 		}
@@ -79,4 +86,43 @@ type redirectNotAllowedError struct {
 func (e *redirectNotAllowedError) Error() string {
 	return fmt.Sprintf("redirected to %q, which is not on the Outbound Connector's list of allowed domains (%s), so the redirect wasn't followed",
 		e.host, AllowedDomainsEnvVar)
+}
+
+// secretAllowed reports whether the secret variable name may be sent to host: its _DOMAINS list
+// allows it. A variable without a list is sent nowhere.
+func (a *HTTPActivities) secretAllowed(name, host string) bool {
+	domains, ok := a.secretDomains[name]
+	return ok && hostIn(host, domains)
+}
+
+// locationGuard is the transport for one request. http.Client parses a 3xx's Location before it
+// calls CheckRedirect, and fails if it can't, without the response, as an error that would be
+// retried: a write the server already received would be sent again, even with redirects off. So
+// locationGuard hides a Location that can't be parsed, and http.Client returns that 3xx as the
+// response, as it does a redirect not followed; restore puts the Location back for the caller.
+type locationGuard struct {
+	base     http.RoundTripper
+	resp     *http.Response // the response whose Location was hidden
+	location []string
+}
+
+func (g *locationGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := g.base.RoundTrip(req)
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode > 399 {
+		return resp, err
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if _, perr := req.URL.Parse(loc); perr != nil {
+			g.resp, g.location = resp, resp.Header.Values("Location")
+			resp.Header.Del("Location")
+		}
+	}
+	return resp, nil
+}
+
+// restore puts back the Location hidden from resp, if any.
+func (g *locationGuard) restore(resp *http.Response) {
+	if resp != nil && resp == g.resp {
+		resp.Header["Location"] = g.location
+	}
 }

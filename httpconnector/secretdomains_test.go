@@ -132,7 +132,6 @@ func TestCheckSecretDomains(t *testing.T) {
 		{key("https://stripe.com/", "HTTP_CONNECTOR_SECRET_STRIPE"), "stripe.com"}, // a parent isn't in the list
 		{key("https://evil.com/", "HTTP_CONNECTOR_SECRET_STRIPE"), "evil.com"},
 		{key("https://api.stripe.com.evil.com/", "HTTP_CONNECTOR_SECRET_STRIPE"), "api.stripe.com.evil.com"},
-		{key("https://api.stripe.com@evil.com/", "HTTP_CONNECTOR_SECRET_STRIPE"), "evil.com"}, // userinfo
 		{key("https://evil.com/api.stripe.com", "HTTP_CONNECTOR_SECRET_STRIPE"), "evil.com"},
 		{key("https://evilapi.stripe.com.co/", "HTTP_CONNECTOR_SECRET_STRIPE"), "evilapi.stripe.com.co"},
 		{header("https://api.stripe.com/", "HTTP_CONNECTOR_SECRET_GOOGLE"), "api.stripe.com"}, // another allowed host's secret
@@ -145,6 +144,10 @@ func TestCheckSecretDomains(t *testing.T) {
 		require.Error(t, err, tc.req.URL)
 		require.Contains(t, err.Error(), `may not be sent to "`+tc.host+`"`, tc.req.URL)
 	}
+
+	// A URL with userinfo, which can make another host look like the secret's, is refused.
+	require.ErrorContains(t, a.CheckSecretDomains(key("https://api.stripe.com@evil.com/", "HTTP_CONNECTOR_SECRET_STRIPE")),
+		"has a user name or password in it")
 
 	// A variable without a list, such as one set after the Outbound Connector started, isn't sent anywhere.
 	err := a.CheckSecretDomains(key("https://api.stripe.com/", "HTTP_CONNECTOR_SECRET_LATER"))

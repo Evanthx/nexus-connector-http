@@ -732,8 +732,8 @@ func TestRequest_NetworkErrorHidesAPIKey(t *testing.T) {
 	require.NotContains(t, ae.Error(), "s3cr3t")
 }
 
-// A redirect the client can't follow doesn't put the API key in the error, even when the server
-// echoes it, escaped, in the Location header.
+// A redirect whose Location can't be parsed is returned as the response, final, with the API key
+// redacted from it and the error, even when the server echoes it, escaped, in the Location header.
 func TestRequest_RedirectErrorHidesAPIKey(t *testing.T) {
 	t.Setenv(testSecretVar, "s3cr3t/x")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -747,9 +747,10 @@ func TestRequest_RedirectErrorHidesAPIKey(t *testing.T) {
 		QueryParams: query("key", testSecretVar),
 	})
 	ae := appErr(t, err)
-	requireKind(t, kindRetry, ae)
-	require.Contains(t, ae.Error(), "failed to parse Location header")
-	require.Contains(t, ae.Error(), "[REDACTED]")
+	out := requireKind(t, kindFinal, ae)
+	location := strings.Join(out.Headers.AdditionalProperties["Location"], "")
+	require.Contains(t, location, "[REDACTED]")
+	require.NotContains(t, location, "s3cr3t")
 	require.NotContains(t, ae.Error(), "s3cr3t")
 }
 
@@ -845,10 +846,14 @@ func TestRequest_RedirectErrorHidesQuotedAPIKey(t *testing.T) {
 		URL:         srv.URL,
 		QueryParams: query("key", testSecretVar),
 	})
-	msg := appErr(t, err).Error()
-	require.Contains(t, msg, "failed to parse Location header")
-	require.NotContains(t, msg, `s3cr\\3t`)
-	require.NotContains(t, msg, `s3cr\3t`)
+	ae := appErr(t, err)
+	out := requireKind(t, kindFinal, ae)
+	location := strings.Join(out.Headers.AdditionalProperties["Location"], "")
+	require.Contains(t, location, "[REDACTED]")
+	for _, s := range []string{ae.Error(), location} {
+		require.NotContains(t, s, `s3cr\\3t`)
+		require.NotContains(t, s, `s3cr\3t`)
+	}
 }
 
 // Redirects stop after maxRedirects, as with http.Client's default policy.
@@ -1061,6 +1066,9 @@ func TestValidate(t *testing.T) {
 			`write it as "HTTP_CONNECTOR_SECRET_TEST"`},
 		{"lower-case name in basic auth", httpapi.RequestInput{URL: "https://x.test", Headers: headers(map[string]string{"Authorization": "Basic bob:Http_Connector_Secret_test"})},
 			`write it as "HTTP_CONNECTOR_SECRET_TEST"`},
+		{"user and password in the URL", httpapi.RequestInput{URL: "https://bob:pw-never-shown@x.test/"},
+			"has a user name or password in it"},
+		{"user in the URL", httpapi.RequestInput{URL: "https://bob@x.test/"}, "has a user name or password in it"},
 		{"prefix with no name", httpapi.RequestInput{URL: "https://x.test", QueryParams: query("key", SecretEnvPrefix)},
 			`"HTTP_CONNECTOR_SECRET_" isn't a secret name the Outbound Connector can fill in`},
 	} {
@@ -1152,4 +1160,56 @@ func TestRequest_NonTextBodyLogRedactsSecretAcrossTheCut(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, logger.String(), "Response body isn't text")
 	require.NotContains(t, logger.String(), key[:8])
+}
+
+// A non-2xx response whose body can't be returned, because it is over the size limit or the
+// connection closed while it was read, keeps its status's result, without the body: a 429 is
+// rate limited, with its Retry-After and its key cached, and a 503 is retried. A 2xx over the limit
+// still fails, not retried (TestRequest_ResponseSizeLimit).
+func TestRequest_ErrorStatusWithUnreadableBody(t *testing.T) {
+	oversized := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, strings.Repeat("x", maxResponseBytes+1))
+		}
+	}
+	interrupted := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "10")
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "partial")
+			w.(http.Flusher).Flush()
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		kind    failureKind
+	}{
+		{"oversized 429", oversized(http.StatusTooManyRequests), kindRateLimited},
+		{"interrupted 429", interrupted(http.StatusTooManyRequests), kindRateLimited},
+		{"oversized 503", oversized(http.StatusServiceUnavailable), kindRetry},
+		{"interrupted 503", interrupted(http.StatusServiceUnavailable), kindRetry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			defer srv.Close()
+			a := newWithWindow(testWindow)
+			req := httpapi.RequestInput{URL: srv.URL}
+			_, err := runRequest(t, a, req)
+			ae := appErr(t, err)
+			out := requireKind(t, tc.kind, ae)
+			require.Empty(t, out.Body)
+			if tc.kind == kindRateLimited {
+				require.InDelta(t, 10*time.Second, ae.NextRetryDelay(), float64(time.Second))
+				require.InDelta(t, 10*time.Second, a.lim.remaining(RateLimitKey(req), time.Now()), float64(time.Second))
+			}
+		})
+	}
 }
