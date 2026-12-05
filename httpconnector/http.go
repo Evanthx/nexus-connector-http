@@ -366,29 +366,29 @@ func loggerFor(ctx context.Context) log.Logger {
 // response without its body. Any other status keeps its own result (see ApplyStatus), with the
 // response but not its body, so a 429 is still rate limited, with its Retry-After, and a 503
 // retried: checkBody then returns false and no error.
-func checkBody(logger log.Logger, url string, resp *http.Response, body []byte, readErr error, start time.Time, timeout time.Duration,
+func checkBody(logger log.Logger, target string, resp *http.Response, body []byte, readErr error, start time.Time, timeout time.Duration,
 	secrets []string, out httpapi.RequestOutput) (bool, error) {
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if readErr != nil {
 		if success {
 			if timedOut(readErr, start, timeout) {
-				msg := fmt.Sprintf("reading the response from %s: not finished within %s", url, timeout)
+				msg := fmt.Sprintf("reading the response from %s: not finished within %s", target, timeout)
 				return false, retryableError(msg, out)
 			}
-			msg := redact(fmt.Sprintf("reading the response from %s: %v", url, readErr), secrets)
+			msg := redact(fmt.Sprintf("reading the response from %s: %v", target, readErr), secrets)
 			return false, retryableError(msg, out)
 		}
-		logger.Warn("Couldn't read the response body, so it isn't returned", "url", redact(url, secrets),
+		logger.Warn("Couldn't read the response body, so it isn't returned", "target", redact(target, secrets),
 			"status", resp.StatusCode, "error", redact(readErr.Error(), secrets))
 		return false, nil
 	}
 	if len(body) > maxResponseBytes {
 		if success {
 			msg := fmt.Sprintf("%s returned status %d, but its body is over the Outbound Connector's %d MiB limit, so the response isn't returned",
-				url, resp.StatusCode, maxResponseBytes>>20)
+				target, resp.StatusCode, maxResponseBytes>>20)
 			return false, finalError(msg, out)
 		}
-		logger.Warn("Response body is over the size limit, so it isn't returned", "url", redact(url, secrets),
+		logger.Warn("Response body is over the size limit, so it isn't returned", "target", redact(target, secrets),
 			"status", resp.StatusCode, "limitMiB", maxResponseBytes>>20)
 		return false, nil
 	}
@@ -400,12 +400,12 @@ func checkBody(logger log.Logger, url string, resp *http.Response, body []byte, 
 		// Redact before cutting: a secret that crosses the cut would no longer match.
 		bodyStart := redact(strconv.Quote(string(body)), secrets)
 		bodyStart = bodyStart[:min(len(bodyStart), logBodyBytes)]
-		logger.Warn("Response body isn't text (UTF-8), so it isn't returned", "url", redact(url, secrets),
+		logger.Warn("Response body isn't text (UTF-8), so it isn't returned", "target", redact(target, secrets),
 			"status", resp.StatusCode, "contentType", resp.Header.Get("Content-Type"), "bodyBytes", len(body),
 			"bodyStart", bodyStart)
 		if success {
 			msg := fmt.Sprintf("%s received the request and answered with status %d, but the response body isn't text (UTF-8), so it can't be returned",
-				url, resp.StatusCode)
+				target, resp.StatusCode)
 			return false, finalError(msg, out)
 		}
 		return false, nil
