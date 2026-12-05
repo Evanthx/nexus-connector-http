@@ -104,6 +104,8 @@ as `Basic user:NAME`, which the Outbound Connector encodes again with the key. A
 parameter or another header, such as `X-Api-Key`, isn't checked: put the name there too. A query
 parameter that names a secret, as in `?api_key=HTTP_CONNECTOR_SECRET_X`, is passed to the connector
 as one of its query parameters, where the Outbound Connector fills it in; it may appear only once.
+A secret name in the wrong case, such as `http_connector_secret_x`, fails the request before
+anything is sent.
 
 ### Caveats, by form
 

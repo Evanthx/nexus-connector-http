@@ -428,7 +428,8 @@ request through the code.
   - `request.go`: `secretName` (`HTTP_CONNECTOR_SECRET_[A-Z0-9_]+`); `build`, in steps `parseURL`,
     `setQuery` (query parameters, through `fillSecrets`), `setHeaders` (headers, through
     `fillHeader`: `fillSecrets` in place, `Bearer ` before an `Authorization` that `isSecretName`,
-    `basicCredentials` encoded; then `httpguts` validation). `fillSecrets` reads each name with
+    `basicCredentials` encoded; then `httpguts` validation). `fillSecrets` first refuses a misspelled name (`CheckSecretNames`:
+    the prefix in any letter case with a name that isn't `A-Z`, `0-9` and `_`), then reads each name with
     `secretEnv`, from `a.env` through `lookupSecret`. Also `secretHeaders` (the canonical names of
     headers that name a secret), `Validate`, `RateLimitKey` (URL + the names `requestSecretVars`
     finds, after the user of a plain basic `Authorization`, `basicUser`), `secrets(req)`.

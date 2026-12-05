@@ -76,8 +76,11 @@ Connector puts `Bearer ` in front.
 | any other header | `HTTP_CONNECTOR_SECRET_X`, or `key=HTTP_CONNECTOR_SECRET_X` | `<key>`, or `key=<key>` |
 | `queryParams` | `HTTP_CONNECTOR_SECRET_X` | `<key>` |
 
-Header names match case-insensitively. `url` and `body` are never searched: a name there is sent
-as it is, since filling in a secret anywhere in content the caller controls could send it anywhere.
+Header names match case-insensitively; secret names don't. A name in a header or query parameter
+value written in another case, such as `http_connector_secret_x` or `HTTP_CONNECTOR_SECRET_Weather`,
+fails the request, not retried, saying how to write it; nothing is sent. `url` and `body` are never
+searched: a name there is sent as it is, since filling in a secret anywhere in content the caller
+controls could send it anywhere.
 
 For example, with this in the Outbound Connector's terminal:
 
